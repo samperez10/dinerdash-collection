@@ -40,11 +40,22 @@ jobs:
           python3 games/dd1/tools/test_lingo_lifter.py
           bash prepare.sh games/dd1/game games/dd2/build/gamefiles
           python3 games/dd2/tools/check_bindings.py games/dd2/build/gamefiles --dispatch games/dd2/generated/dll/recomp_dispatch.c
-      - name: Install Android toolchain
+      - name: Install Android toolchain and ccache
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ccache
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+      - name: Cache native ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ndk-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'games/**/CMakeLists.txt', 'games/**/runtime/**') }}
+          restore-keys: |
+            ndk-ccache-${{ runner.os }}-
       - name: Assemble and verify signed collection
         env:
+          CCACHE_ENABLED: '1'
+          CCACHE_MAXSIZE: 1G
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/collection.p12
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

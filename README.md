@@ -1,0 +1,70 @@
+# Diner Dash Collection
+
+Native ARM64 Android collection of statically recompiled classic **Diner Dash** PC titles, packaged behind a unified Jetpack Compose launcher and shared touch-first runtime.
+
+No proprietary game binaries, scripts, audio, or artwork are stored in this repository. Each supported game is lifted from a user-supplied retail copy via `prepare.sh` at build time.
+
+---
+
+## Collection Roadmap
+
+| # | Title | Year | Original Engine | Status | Notes |
+| :-: | --- | :-: | --- | --- | --- |
+| 1 | **Diner Dash** | 2004 | Macromedia Director (Lingo) | **Playable** | Full 50-level Career & Endless, audio, saves, quick-menu cheats |
+| 2 | **Diner Dash 2: Restaurant Rescue** | 2006 | PlayFirst Playground (`dinerdash2.exe` + `pflib.dll`) | **Playable** | Static x86→C recompilation, DirectDraw/D3D7 blitter, DirectSound 7 Ogg mixer, `prefs.dat` saves, touch drag-lift & IME |
+| 3 | **Diner Dash: Flo on the Go** | 2006 | PlayFirst Playground (single EXE) | **Planned (Next)** | Unpacked 1.28 MB PE audited — 193/194 OS imports already shared with DD2 |
+| 4 | **Diner Dash: Hometown Hero** | 2007 | PlayFirst Playground (single EXE) | **Planned** | Unpacked 4.87 MB PE audited (`210 MB` assets) |
+| 5 | **Diner Dash 5: BOOM!** | 2010 | PlayFirst Playground | **Investigating** | Retail copy requires unpacked binary prior to lifting |
+| 6 | **Diner Dash: Flo Through Time** | 2011 | PlayFirst Playground (single EXE) | **Planned** | Unpacked 2.74 MB PE audited (`26.5 MB` assets) |
+
+---
+
+## Android Features
+
+- **Diner Booth Launcher:** Custom Jetpack Compose Material 3 theme (Warm Porcelain light & Warm Espresso dark modes, Cherry Red accent, WCAG AA+ contrast, system reduced-motion support) with a floating pill navigation dock (`Play`, `Library`, `Settings`).
+- **Authentic Game Identity:** Official chrome diner-bell adaptive icon for the collection plus authentic retail-extracted Flo icons built at prepare time for playable titles (`tools/build_game_icons.py`).
+- **Capability-Driven Quick Menu:** Shared auto-hiding right-edge `FloatingMenuOverlay` across titles — Display mode (`Fill` / `4:3`), `Hide mouse cursor`, `Drag lift offset`, soft-keyboard toggle (for profile naming), and per-title cheat capabilities where supported.
+- **Saves & Backup:** Per-game save tracking (`lunchprefs.pref`, `prefs.dat`) with Storage Access Framework Export, Import/Restore, and confirmed Reset right from Settings or each game's options sheet.
+
+---
+
+## Repository Layout
+
+```text
+├── CMakeLists.txt                   # Unified Android NDK CMake (libdinerdash.so + libdinerdash2.so)
+├── prepare.sh                       # Lifts DD1 + DD2, stages assets & builds authentic port icons into ignored inputs/
+├── tools/build_game_icons.py        # Composites authentic 512x512 DD1/DD2 port tiles at build time
+├── app/                             # Android collection app (Launcher, DD2Activity, Diner Booth theme, icons)
+└── games/
+    ├── dd1/                         # Diner Dash (2004) Lingo lifter, Director runtime, host tests & cheats
+    └── dd2/                         # Diner Dash 2 (2006) x86->C lifter, Win32/DDraw7/DSound7 runtime, JNI & CTest suite
+```
+
+---
+
+## Building Locally
+
+Requires Python 3.11+ (`pillow`, `pefile`, `capstone`), CMake 3.22+, Ninja, JDK 17, Gradle 8.5, and Android SDK/NDK `26.1.10909125`.
+
+```sh
+# 1. Lift binaries, stage assets, and generate authentic per-game icons into ignored inputs/
+bash prepare.sh /path/to/dd1/game /path/to/dd2/gamefiles
+
+# 2. Assemble the Android ARM64 APK
+gradle :app:assembleDebug
+```
+
+### Running Host Verification Tests
+
+```sh
+# Diner Dash 2 (bindings, boot, display, Level 1 gameplay, save persistence, DirectSound audio, SIMD)
+cd games/dd2
+python3 tools/lift.py /path/to/dd2/gamefiles -o generated
+python3 tools/check_bindings.py /path/to/dd2/gamefiles --dispatch generated/dll/recomp_dispatch.c
+python3 tests/compare_simd.py generated
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDD2_ASSETS=/path/to/dd2/gamefiles/assets
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+See [games/dd2/README.md](games/dd2/README.md) for detailed DD2 lifter and milestone documentation.
