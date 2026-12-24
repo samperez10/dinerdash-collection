@@ -1,0 +1,43 @@
+#pragma once
+#include "recomp_runtime.h"
+#include <stdio.h>
+#define DD2_MAX_FILES 64
+
+// One process and its main thread for the host initialization test.
+typedef struct {
+    CpuContext cpu;
+    const char* assets;
+    FILE* files[DD2_MAX_FILES];
+    bool is_log[DD2_MAX_FILES];
+    uint64_t asset_bytes;
+    uint32_t tls[64];
+    uint64_t tls_used;
+    uint32_t heap_next;
+    uint32_t heaps;
+    char title[80];
+    uint32_t window_proc;
+    struct {
+        uint32_t entry;
+        uint32_t argument;
+    } workers[2];
+    uint32_t worker_count;
+    uint32_t mutex_count;
+    uint32_t window_style;
+    uint32_t user_data;
+    uint32_t width, height;
+    bool window_created;
+    uint32_t unhandled_filter;
+} DD2Process;
+
+static inline uint32_t arg(CpuContext* cpu, unsigned index) {
+    return mem_rd32(cpu->mem, cpu->esp + 4 * (index + 1));
+}
+
+static inline void finish(CpuContext* cpu, unsigned count, uint32_t value) {
+    cpu->eax = value;
+    cpu->esp += (count + 1) * 4;
+}
+
+bool dd2_file_call(DD2Process* process, const char* name);
+void dd2_user32(DD2Process* process, uint32_t slot, const char* name);
+void dd2_create_display(DD2Process* process);

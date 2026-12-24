@@ -58,3 +58,9 @@ python3 tests/compare_simd.py generated
 The DD2 lifter and scalar helpers derive from chromadrome-android commit cc756d7. Discovery includes every imported PFLib code target. Each module has its own import wrappers, dispatch table and mapped image. The host initializes the Windows import slots with their own addresses so that indirect calls enter the corresponding wrapper. Unknown operations fail the test.
 
 The SIMD differential check compiles the emitted statements with the host compiler, executes one instruction at a time in Unicorn, and compares general registers, flags, XMM lanes and scratch memory. Its three input sets cover the pinned build's vector sites. Floating-point exception flags, extended x87 precision and instruction history remain outside its coverage.
+
+## M2 initialization fixture
+
+Add `-DDD2_ASSETS="$game/assets"` when configuring CMake to enable the second CTest. Use an absolute path when configuring from a different directory. The workflow downloads the DD2 edition from the private assets-dd2 release and checks its digest.
+
+The host exercises DLL process attach, WinMain startup, the PlayFirst window title, the full strings.xml read and the request for IDirectDraw7. Set DD2_TRACE_IMPORTS=1 for a trace. The host supplies a single-threaded bootstrap environment, queues the two workers without scheduling them, reports no sound driver and holds game logs in temporary files. Its bounded allocation arena is reclaimed on process exit. This test ends before surface creation and requires no display.
