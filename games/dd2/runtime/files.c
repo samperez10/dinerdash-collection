@@ -187,7 +187,7 @@ static uint32_t open_file(DD2Process* process, const char* name, uint32_t access
     bool logging = !strcasecmp(name, "C:\\DD2/logfile.txt") || !strcasecmp(name, "C:\\playground.log") ||
                    !strcasecmp(name, "C:\\DD2\\logfile.txt");
     if (logging && (mode == 2 || mode == 4)) {
-        handle = tmpfile();
+        handle = fopen("/dev/null", "wb");
         kind = DD2_FILE_LOG;
     } else if (resolve_save_path(process, name, path, sizeof(path))) {
         bool want_write = (access & 0x40000000u) != 0;
@@ -244,6 +244,16 @@ static uint32_t open_file(DD2Process* process, const char* name, uint32_t access
         if (!process->files[i]) {
             process->files[i] = handle;
             process->file_kind[i] = kind;
+            if (kind == DD2_FILE_ASSET_STDIO || kind == DD2_FILE_ASSET_CUSTOM) {
+                char lower[256];
+                size_t n = strlen(name);
+                if (n >= sizeof(lower))
+                    n = sizeof(lower) - 1;
+                for (size_t k = 0; k < n; k++)
+                    lower[k] = (char)tolower((unsigned char)(name[k] == '\\' ? '/' : name[k]));
+                lower[n] = '\0';
+                process->last_asset_is_cursor = strstr(lower, "cursor/") != NULL;
+            }
             cpu->last_error = 0;
             return FIRST_HANDLE + i;
         }
@@ -288,7 +298,8 @@ bool dd2_file_call(DD2Process* process, const char* name) {
         const char* requested = (char*)mem + first;
         char path[PATH_MAX], rel[PATH_MAX];
         struct stat st;
-        if (!strcasecmp(requested, "C:\\DD2") || !strcasecmp(requested, "C:\\DD2\\")) {
+        if (!strcasecmp(requested, "C:\\DD2") || !strcasecmp(requested, "C:\\DD2\\") ||
+            !strcasecmp(requested, "C:\\DD2\\assets") || !strcasecmp(requested, "assets")) {
             finish(cpu, 1, 16);
         } else if (resolve_save_path(process, requested, path, sizeof(path)) && !stat(path, &st)) {
             finish(cpu, 1, S_ISDIR(st.st_mode) ? 16 : 128);

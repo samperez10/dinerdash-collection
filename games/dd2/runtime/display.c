@@ -593,6 +593,11 @@ static void device_method(DD2Process* process, uint32_t method) {
         break;
     case 25: {
         uint32_t ptype = arg(cpu, 1), fvf = arg(cpu, 2), vaddr = arg(cpu, 3), count = arg(cpu, 4);
+        if (process->hide_cursor && process->textures[0] &&
+            lookup(process, process->textures[0])->is_cursor) {
+            finish(cpu, 6, 0);
+            break;
+        }
         if (ptype == 2 && fvf == 0x1c4 && !process->textures[0]) {
             draw_lines(process, vaddr, count);
             finish(cpu, 6, 0);
@@ -750,7 +755,9 @@ static void display_method(DD2Process* process, uint32_t method) {
             for (uint32_t y = 0; y < h; y++)
                 memcpy(mem + target->pixels + y * pitch(target), mem + ptr + y * stride, bytes);
         }
-        lookup(process, address)->alpha = (mem_rd32(mem, first + 76) & 1) != 0;
+        Surface* created = lookup(process, address);
+        created->alpha = (mem_rd32(mem, first + 76) & 1) != 0;
+        created->is_cursor = process->last_asset_is_cursor && w <= 64 && h <= 64;
         mem_wr32(mem, arg(cpu, 2), address);
         if (caps & 0x200) {
             process->primary = address;
@@ -815,6 +822,8 @@ static void display_method(DD2Process* process, uint32_t method) {
 static void copy_rect(DD2Process* p, Surface* dst, unsigned x, unsigned y, Surface* src, unsigned sx,
                       unsigned sy, unsigned width, unsigned height) {
     uint8_t* mem = p->cpu.mem;
+    if (src->is_cursor && dst->width <= 64 && dst->height <= 64)
+        dst->is_cursor = true;
     if (dst->indexed && !src->indexed)
         recomp_unimplemented(&p->cpu, 0, "quantized blit");
     for (unsigned row = 0; row < height; row++) {

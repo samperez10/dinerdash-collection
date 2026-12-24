@@ -513,6 +513,8 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 4, 1);
     } else if (!strcmp(name, "ExitProcess")) {
         process->quit_posted = true;
+        if (process->exit_jump)
+            longjmp(*process->exit_jump, 1);
         finish(cpu, 1, 0);
     } else {
         recomp_unimplemented(cpu, slot, name);

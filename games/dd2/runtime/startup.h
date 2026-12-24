@@ -9,7 +9,7 @@
 typedef struct {
     uint32_t width, height, caps, pixels, refs, attachment;
     uint32_t palette, capacity;
-    bool alpha, indexed, has_private;
+    bool alpha, indexed, has_private, is_cursor;
     uint8_t private_key[16], private_data[20];
 } Surface;
 
@@ -96,12 +96,14 @@ typedef struct DD2Process {
     uint8_t key_state[256];
     bool quit_posted;
     bool hide_cursor;
+    bool last_asset_is_cursor;
     bool audio_enabled;
     void* audio_state;
     uint32_t last_audio_tick_ms;
     bool in_audio_tick;
     uint32_t sleep_ms_cap;
     uint64_t time_offset_ms;
+    jmp_buf* exit_jump;
     void* host_userdata;
 } DD2Process;
 
