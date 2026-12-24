@@ -19,8 +19,9 @@ enum {
     DEVICE_METHODS = 0x30003000,
     DD_METHODS = 0x30000000,
     SURFACE_METHODS = 0x30001000,
-    PIXEL_BASE = 0x08000000,
-    PIXEL_LIMIT = 0x0f000000
+    HEAP_LIMIT = 0x08000000,
+    PIXEL_BASE = 0x12000000,
+    PIXEL_LIMIT = DD2_ARENA_SIZE
 };
 
 static void object(uint8_t* mem, uint32_t address, uint32_t table, uint32_t methods) {
@@ -80,13 +81,23 @@ static uint32_t create_surface(DD2Process* process, uint32_t w, uint32_t h, uint
         recomp_unimplemented(&process->cpu, 0, "invalid surface size");
     Surface desc = {.width = w, .height = h, .caps = caps, .refs = 1, .indexed = indexed};
     uint32_t bytes = pitch(&desc) * h;
-    // Retain released allocations and choose the smallest block that fits.
+    // Retain released allocations: prefer a close fit (<= 2x) so tiny surfaces don't
+    // consume multi-MB texture slots; fall back to any fitting slot if arena runs low.
     uint32_t index = process->surface_count;
+    uint32_t fallback = process->surface_count;
     for (uint32_t i = 0; i < process->surface_count; i++) {
         Surface* free_slot = &process->surfaces[i];
-        if (!free_slot->refs && free_slot->capacity >= bytes &&
-            (index == process->surface_count || free_slot->capacity < process->surfaces[index].capacity))
-            index = i;
+        if (!free_slot->refs && free_slot->capacity >= bytes) {
+            if (fallback == process->surface_count || free_slot->capacity < process->surfaces[fallback].capacity)
+                fallback = i;
+            if (free_slot->capacity <= bytes * 2u &&
+                (index == process->surface_count || free_slot->capacity < process->surfaces[index].capacity))
+                index = i;
+        }
+    }
+    if (index == process->surface_count &&
+        (process->surface_count >= DD2_MAX_SURFACES || bytes > PIXEL_LIMIT - process->next_pixel)) {
+        index = fallback;
     }
     if (index == process->surface_count) {
         if (index >= DD2_MAX_SURFACES || bytes > PIXEL_LIMIT - process->next_pixel)
@@ -192,6 +203,9 @@ static void d3d_method(DD2Process* process, uint32_t method) {
         }
         mem_wr32(mem, arg(cpu, 2), 0);
         finish(cpu, 3, 0x80004002);
+        break;
+    case 1:
+        finish(cpu, 1, 1);
         break;
     case 2:
         finish(cpu, 1, 1);
@@ -670,6 +684,12 @@ static void device_method(DD2Process* process, uint32_t method) {
         recomp_unimplemented(cpu, method, "draw primitive");
         break;
     }
+    case 1: // AddRef
+        finish(cpu, 1, 1);
+        break;
+    case 2: // Release
+        finish(cpu, 1, 0);
+        break;
     case 7: // GetDirect3D
         mem_wr32(mem, arg(cpu, 1), D3D_OBJECT);
         finish(cpu, 2, 0);
@@ -720,6 +740,9 @@ static void display_method(DD2Process* process, uint32_t method) {
     uint8_t* mem = cpu->mem;
     uint32_t first = arg(cpu, 1);
     switch (method) {
+    case 1:
+        finish(cpu, 1, 1);
+        break;
     case 2:
         finish(cpu, 1, 1);
         break;
@@ -773,7 +796,7 @@ static void display_method(DD2Process* process, uint32_t method) {
             Surface* target = lookup(process, address);
             uint32_t ptr = mem_rd32(mem, first + 36), stride = mem_rd32(mem, first + 16);
             uint32_t bytes = w * (target->indexed ? 1 : 4);
-            if (!ptr || stride < bytes || (uint64_t)ptr + (uint64_t)stride * (h - 1) + bytes > PIXEL_BASE)
+            if (!ptr || stride < bytes || (uint64_t)ptr + (uint64_t)stride * (h - 1) + bytes > HEAP_LIMIT)
                 recomp_unimplemented(cpu, ptr, "invalid upload bounds");
             for (uint32_t y = 0; y < h; y++)
                 memcpy(mem + target->pixels + y * pitch(target), mem + ptr + y * stride, bytes);
@@ -828,6 +851,9 @@ static void display_method(DD2Process* process, uint32_t method) {
         if (arg(cpu, 3))
             mem_wr32(mem, arg(cpu, 3), PIXEL_LIMIT - process->next_pixel);
         finish(cpu, 4, 0);
+        break;
+    case 19: // RestoreDisplayMode
+        finish(cpu, 1, 0);
         break;
     case 20: // SetCooperativeLevel
         finish(cpu, 3, 0);

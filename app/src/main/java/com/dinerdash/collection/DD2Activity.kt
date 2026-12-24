@@ -63,24 +63,26 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     private external fun nativeStartGame(
         assetManager: AssetManager,
         saveDir: String,
+        surface: Surface,
         surfW: Int,
         surfH: Int,
         aspectFill: Boolean,
         hideCursor: Boolean
-    )
-    private external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int)
-    private external fun nativeSurfaceChanged(width: Int, height: Int)
-    private external fun nativeSurfaceDestroyed()
-    private external fun nativeSetPaused(paused: Boolean)
-    private external fun nativeSetAspectFill(fill: Boolean)
-    private external fun nativeSetHideCursor(hide: Boolean)
+    ): Long
+    private external fun nativeSurfaceCreated(sessionId: Long, surface: Surface, width: Int, height: Int)
+    private external fun nativeSurfaceChanged(sessionId: Long, width: Int, height: Int)
+    private external fun nativeSurfaceDestroyed(sessionId: Long)
+    private external fun nativeSetPaused(sessionId: Long, paused: Boolean)
+    private external fun nativeSetAspectFill(sessionId: Long, fill: Boolean)
+    private external fun nativeSetHideCursor(sessionId: Long, hide: Boolean)
     private external fun nativeMapTouch(sx: Float, sy: Float): Int
-    private external fun nativeSendMouseMove(gx: Int, gy: Int)
-    private external fun nativeSendMouseButton(btn: Int, down: Boolean, gx: Int, gy: Int)
-    private external fun nativeSendKey(vk: Int, down: Boolean, ch: Int)
-    private external fun nativeRequestQuit()
-    private external fun nativeGetUiStateMask(): Int
-    private external fun nativeIsPointInTextField(gx: Int, gy: Int): Boolean
+    private external fun nativeSendMouseMove(sessionId: Long, gx: Int, gy: Int)
+    private external fun nativeSendMouseButton(sessionId: Long, btn: Int, down: Boolean, gx: Int, gy: Int)
+    private external fun nativeSendKey(sessionId: Long, vk: Int, down: Boolean, ch: Int)
+    private external fun nativeRequestQuit(sessionId: Long)
+    private external fun nativeGetUiStateMask(sessionId: Long): Int
+    private external fun nativeIsPointInTextField(sessionId: Long, gx: Int, gy: Int): Boolean
+    private external fun nativeGetLastError(sessionId: Long): String?
     private external fun nativeFrameCount(): Long
 
     private lateinit var rootFrame: FrameLayout
@@ -90,6 +92,7 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     private val uiHandler = Handler(Looper.getMainLooper())
 
     private var gameStarted = false
+    private var sessionId = 0L
     private var sessionStartMs = 0L
     private var textInputActive = false
     private var imeVisibleFallback = false
@@ -104,10 +107,21 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
 
     private val pollRunnable = object : Runnable {
         override fun run() {
-            if (nativeLoaded && gameStarted) {
-                val mask = nativeGetUiStateMask()
+            if (nativeLoaded && gameStarted && sessionId != 0L) {
+                val mask = nativeGetUiStateMask(sessionId)
                 if ((mask and UI_QUIT_REQUESTED) != 0) {
-                    finish()
+                    val err = nativeGetLastError(sessionId)
+                    if (!err.isNullOrBlank()) {
+                        gameStarted = false
+                        AlertDialog.Builder(this@DD2Activity)
+                            .setTitle("Diner Dash 2 Error")
+                            .setMessage(err)
+                            .setPositiveButton("Close") { _, _ -> finish() }
+                            .setCancelable(false)
+                            .show()
+                    } else {
+                        finish()
+                    }
                     return
                 }
                 val wantIme = (mask and UI_TEXT_INPUT) != 0
@@ -161,12 +175,12 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
                 override fun onToggleAspectFill(fill: Boolean) {
                     aspectFill = fill
                     savePrefs()
-                    if (nativeLoaded && gameStarted) nativeSetAspectFill(fill)
+                    if (nativeLoaded && gameStarted) nativeSetAspectFill(sessionId, fill)
                 }
                 override fun onToggleHideCursor(hide: Boolean) {
                     hideCursor = hide
                     savePrefs()
-                    if (nativeLoaded && gameStarted) nativeSetHideCursor(hide)
+                    if (nativeLoaded && gameStarted) nativeSetHideCursor(sessionId, hide)
                 }
                 override fun onToggleDragLift(enabled: Boolean) {
                     dragLift = enabled
@@ -212,10 +226,10 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         loadPrefs()
         sessionStartMs = SystemClock.elapsedRealtime()
         applyImmersiveFullscreen()
-        if (nativeLoaded && gameStarted) {
-            nativeSetAspectFill(aspectFill)
-            nativeSetHideCursor(hideCursor)
-            nativeSetPaused(false)
+        if (nativeLoaded && gameStarted && sessionId != 0L) {
+            nativeSetAspectFill(sessionId, aspectFill)
+            nativeSetHideCursor(sessionId, hideCursor)
+            nativeSetPaused(sessionId, false)
         }
         uiHandler.removeCallbacks(pollRunnable)
         uiHandler.post(pollRunnable)
@@ -232,8 +246,13 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
             val stats = getSharedPreferences("collection", Context.MODE_PRIVATE)
             stats.edit().putLong("dd2.played", stats.getLong("dd2.played", 0L) + elapsed).apply()
         }
-        if (nativeLoaded && gameStarted) {
-            nativeSetPaused(true)
+        if (nativeLoaded && gameStarted && sessionId != 0L) {
+            if (isFinishing) {
+                nativeRequestQuit(sessionId)
+                gameStarted = false
+            } else {
+                nativeSetPaused(sessionId, true)
+            }
         }
         super.onPause()
     }
@@ -246,8 +265,8 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
             backInvokedCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             backInvokedCallback = null
         }
-        if (nativeLoaded && gameStarted) {
-            nativeRequestQuit()
+        if (nativeLoaded && gameStarted && sessionId != 0L) {
+            nativeRequestQuit(sessionId)
             gameStarted = false
         }
         super.onDestroy()
@@ -315,21 +334,22 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         val rect = holder.surfaceFrame
         val w = rect.width().coerceAtLeast(1)
         val h = rect.height().coerceAtLeast(1)
-        nativeSurfaceCreated(holder.surface, w, h)
         if (!gameStarted) {
             gameStarted = true
-            nativeStartGame(assets, saveDir.absolutePath, w, h, aspectFill, hideCursor)
+            sessionId = nativeStartGame(assets, saveDir.absolutePath, holder.surface, w, h, aspectFill, hideCursor)
+        } else if (sessionId != 0L) {
+            nativeSurfaceCreated(sessionId, holder.surface, w, h)
         }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (!nativeLoaded) return
-        nativeSurfaceChanged(width.coerceAtLeast(1), height.coerceAtLeast(1))
+        if (!nativeLoaded || sessionId == 0L) return
+        nativeSurfaceChanged(sessionId, width.coerceAtLeast(1), height.coerceAtLeast(1))
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        if (!nativeLoaded) return
-        nativeSurfaceDestroyed()
+        if (!nativeLoaded || sessionId == 0L) return
+        nativeSurfaceDestroyed(sessionId)
     }
 
     private fun mapToGame(x: Float, y: Float, applyLift: Boolean): Pair<Int, Int>? {
@@ -353,18 +373,18 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
                 activePointerId = event.getPointerId(0)
                 val pos = mapToGame(event.x, event.y, applyLift = false) ?: return true
                 val (gx, gy) = pos
-                if (textInputActive && nativeIsPointInTextField(gx, gy)) {
+                if (textInputActive && nativeIsPointInTextField(sessionId, gx, gy)) {
                     showSoftKeyboard()
                 }
-                nativeSendMouseMove(gx, gy)
-                nativeSendMouseButton(BTN_LEFT, true, gx, gy)
+                nativeSendMouseMove(sessionId, gx, gy)
+                nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
             }
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(activePointerId)
                 if (idx >= 0) {
                     val pos = mapToGame(event.getX(idx), event.getY(idx), applyLift = true)
                     if (pos != null) {
-                        nativeSendMouseMove(pos.first, pos.second)
+                        nativeSendMouseMove(sessionId, pos.first, pos.second)
                     }
                 }
             }
@@ -372,8 +392,8 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
                 val idx = event.findPointerIndex(activePointerId).let { if (it >= 0) it else 0 }
                 val pos = mapToGame(event.getX(idx), event.getY(idx), applyLift = true)
                 if (pos != null) {
-                    nativeSendMouseMove(pos.first, pos.second)
-                    nativeSendMouseButton(BTN_LEFT, false, pos.first, pos.second)
+                    nativeSendMouseMove(sessionId, pos.first, pos.second)
+                    nativeSendMouseButton(sessionId, BTN_LEFT, false, pos.first, pos.second)
                 }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
             }
@@ -382,9 +402,9 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun sendTapKey(vk: Int, ch: Int) {
-        if (!nativeLoaded || !gameStarted) return
-        nativeSendKey(vk, true, ch)
-        nativeSendKey(vk, false, ch)
+        if (!nativeLoaded || !gameStarted || sessionId == 0L) return
+        nativeSendKey(sessionId, vk, true, ch)
+        nativeSendKey(sessionId, vk, false, ch)
     }
 
     private fun isImeCurrentlyVisible(): Boolean {

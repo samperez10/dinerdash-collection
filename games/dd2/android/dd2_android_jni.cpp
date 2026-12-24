@@ -274,8 +274,10 @@ struct GlesPresenter {
 struct DD2Bridge {
     std::mutex mu;
     std::mutex audioMu;
+    jobject assetMgrGlobalRef = nullptr;
     AAssetManager* assetMgr = nullptr;
     std::string saveDir;
+    std::string lastError;
     ANativeWindow* pendingWindow = nullptr;
     bool surfaceDirty = false;
     bool surfaceDestroyed = false;
@@ -284,6 +286,7 @@ struct DD2Bridge {
     bool aspectFill = true;
     bool hideCursor = true;
 
+    std::atomic<uint64_t> activeSessionId{0};
     std::atomic<bool> running{false};
     std::atomic<bool> paused{false};
     std::atomic<bool> stopRequested{false};
@@ -544,14 +547,18 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
     }
 }
 
-void gameThreadMain() {
+void gameThreadMain(uint64_t mySessionId) {
     auto& b = bridge();
-    const size_t arenaSize = static_cast<size_t>(DD2_DLL_IMAGE_BASE) + static_cast<size_t>(DD2_DLL_IMAGE_SIZE);
+    const size_t arenaSize = static_cast<size_t>(DD2_ARENA_SIZE);
     uint8_t* arena = static_cast<uint8_t*>(
         mmap(nullptr, arenaSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     if (arena == MAP_FAILED) {
         LOGE("mmap(%zu) for DD2 guest arena failed", arenaSize);
-        b.quitRequested.store(true, std::memory_order_release);
+        if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+            std::lock_guard<std::mutex> lk(b.mu);
+            b.lastError = "Failed to allocate guest memory arena";
+            b.quitRequested.store(true, std::memory_order_release);
+        }
         b.running.store(false, std::memory_order_release);
         return;
     }
@@ -559,7 +566,11 @@ void gameThreadMain() {
     if (!loadImageFromAssets(b.assetMgr, "dd2/exe/image.bin", arena + DD2_EXE_IMAGE_BASE, DD2_EXE_IMAGE_SIZE) ||
         !loadImageFromAssets(b.assetMgr, "dd2/dll/image.bin", arena + DD2_DLL_IMAGE_BASE, DD2_DLL_IMAGE_SIZE)) {
         munmap(arena, arenaSize);
-        b.quitRequested.store(true, std::memory_order_release);
+        if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+            std::lock_guard<std::mutex> lk(b.mu);
+            b.lastError = "Failed to load DD2 binary images from APK assets";
+            b.quitRequested.store(true, std::memory_order_release);
+        }
         b.running.store(false, std::memory_order_release);
         return;
     }
@@ -631,15 +642,19 @@ void gameThreadMain() {
 
     {
         std::lock_guard<std::mutex> lk(b.mu);
-        b.tfCount = 0;
         b.presenter.destroySurface();
-        if (b.pendingWindow) {
-            ANativeWindow_release(b.pendingWindow);
-            b.pendingWindow = nullptr;
+        if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+            b.tfCount = 0;
+            if (b.pendingWindow) {
+                ANativeWindow_release(b.pendingWindow);
+                b.pendingWindow = nullptr;
+            }
         }
     }
-    b.uiStateMask.store(0, std::memory_order_release);
-    b.quitRequested.store(true, std::memory_order_release);
+    if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+        b.uiStateMask.store(0, std::memory_order_release);
+        b.quitRequested.store(true, std::memory_order_release);
+    }
     b.running.store(false, std::memory_order_release);
 }
 
@@ -649,8 +664,15 @@ extern "C" {
 
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
     LOGE("DD2 unimplemented at %08x (esp=%08x): %s", va, ctx->esp, message ? message : "(null)");
+    auto& b = bridge();
+    if (!b.stopRequested.load(std::memory_order_acquire)) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "Runtime error at 0x%08x: %s", va, message ? message : "(null)");
+        std::lock_guard<std::mutex> lk(b.mu);
+        b.lastError = buf;
+    }
     auto* proc = reinterpret_cast<DD2Process*>(ctx);
-    bridge().quitRequested.store(true, std::memory_order_release);
+    b.quitRequested.store(true, std::memory_order_release);
     if (proc && proc->exit_jump)
         longjmp(*proc->exit_jump, 2);
 }
@@ -713,28 +735,46 @@ void dd2_idle(DD2Process* process) {
     pumpInputAndSurface(process, true);
 }
 
-JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeStartGame(
+JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD2Activity_nativeStartGame(
     JNIEnv* env, jobject /*thiz*/, jobject assetManager, jstring saveDir,
-    jint surfW, jint surfH, jboolean aspectFill, jboolean hideCursor) {
+    jobject surface, jint surfW, jint surfH, jboolean aspectFill, jboolean hideCursor) {
     auto& b = bridge();
-    if (b.running.load(std::memory_order_acquire)) {
-        b.stopRequested.store(true, std::memory_order_release);
-    }
+    // Claim a new session ID first so stale callbacks from any previous Activity are ignored.
+    const uint64_t newSession = b.activeSessionId.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    // Cleanly stop and join any previous game thread BEFORE binding the new surface.
+    b.stopRequested.store(true, std::memory_order_release);
+    b.paused.store(false, std::memory_order_release);
     if (b.gameThread.joinable()) {
         b.gameThread.join();
     }
 
+    ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
     const char* saveChars = env->GetStringUTFChars(saveDir, nullptr);
     {
         std::lock_guard<std::mutex> lk(b.mu);
-        b.assetMgr = AAssetManager_fromJava(env, assetManager);
+        if (b.assetMgrGlobalRef) {
+            env->DeleteGlobalRef(b.assetMgrGlobalRef);
+            b.assetMgrGlobalRef = nullptr;
+        }
+        b.assetMgrGlobalRef = env->NewGlobalRef(assetManager);
+        b.assetMgr = AAssetManager_fromJava(env, b.assetMgrGlobalRef);
         b.saveDir = saveChars ? saveChars : "";
+        b.lastError.clear();
+        if (b.pendingWindow) {
+            ANativeWindow_release(b.pendingWindow);
+            b.pendingWindow = nullptr;
+        }
+        b.pendingWindow = win;
         b.surfW = std::max(1, static_cast<int>(surfW));
         b.surfH = std::max(1, static_cast<int>(surfH));
         b.aspectFill = aspectFill == JNI_TRUE;
         b.hideCursor = hideCursor == JNI_TRUE;
+        b.surfaceDirty = (win != nullptr);
+        b.surfaceDestroyed = false;
         b.events.clear();
         b.lastFrame.clear();
+        b.tfCount = 0;
         b.redrawNeeded = false;
     }
     if (saveChars) env->ReleaseStringUTFChars(saveDir, saveChars);
@@ -742,14 +782,17 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeStartGame
     b.stopRequested.store(false, std::memory_order_release);
     b.quitRequested.store(false, std::memory_order_release);
     b.paused.store(false, std::memory_order_release);
+    b.uiStateMask.store(0, std::memory_order_release);
     b.frames.store(0, std::memory_order_release);
     b.running.store(true, std::memory_order_release);
-    b.gameThread = std::thread(gameThreadMain);
+    b.gameThread = std::thread(gameThreadMain, newSession);
+    return static_cast<jlong>(newSession);
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceCreated(
-    JNIEnv* env, jobject /*thiz*/, jobject surface, jint width, jint height) {
+    JNIEnv* env, jobject /*thiz*/, jlong sessionId, jobject surface, jint width, jint height) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
     std::lock_guard<std::mutex> lk(b.mu);
     if (b.pendingWindow) ANativeWindow_release(b.pendingWindow);
@@ -762,8 +805,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceCr
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceChanged(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint width, jint height) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint width, jint height) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.surfW = std::max(1, static_cast<int>(width));
     b.surfH = std::max(1, static_cast<int>(height));
@@ -772,8 +816,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceCh
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceDestroyed(
-    JNIEnv* /*env*/, jobject /*thiz*/) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.surfaceDestroyed = true;
     b.surfaceDirty = false;
@@ -784,8 +829,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSurfaceDe
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSetPaused(
-    JNIEnv* /*env*/, jobject /*thiz*/, jboolean paused) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jboolean paused) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     bool p = (paused == JNI_TRUE);
     b.paused.store(p, std::memory_order_release);
     if (b.activeProcess) dd2_audio_set_paused(b.activeProcess, p);
@@ -797,8 +843,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSetPaused
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSetAspectFill(
-    JNIEnv* /*env*/, jobject /*thiz*/, jboolean fill) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jboolean fill) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.aspectFill = (fill == JNI_TRUE);
     b.presenter.resize(b.surfW, b.surfH, b.aspectFill);
@@ -806,8 +853,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSetAspect
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSetHideCursor(
-    JNIEnv* /*env*/, jobject /*thiz*/, jboolean hide) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jboolean hide) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.hideCursor = (hide == JNI_TRUE);
     b.events.push_back(InputEv{InputEv::Kind::SetHideCursor, 0, 0, 0, b.hideCursor});
@@ -821,29 +869,33 @@ JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD2Activity_nativeMapTouch(
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSendMouseMove(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint gx, jint gy) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint gx, jint gy) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.events.push_back(InputEv{InputEv::Kind::MouseMove, gx, gy, 0, false});
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSendMouseButton(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint btn, jboolean down, jint gx, jint gy) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint btn, jboolean down, jint gx, jint gy) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.events.push_back(InputEv{InputEv::Kind::MouseBtn, btn, gx, gy, down == JNI_TRUE});
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeSendKey(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint vk, jboolean down, jint ch) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint vk, jboolean down, jint ch) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(b.mu);
     b.events.push_back(InputEv{InputEv::Kind::Key, vk, 0, ch, down == JNI_TRUE});
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeRequestQuit(
-    JNIEnv* /*env*/, jobject /*thiz*/) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     b.stopRequested.store(true, std::memory_order_release);
     b.paused.store(false, std::memory_order_release);
     if (b.gameThread.joinable()) {
@@ -852,8 +904,9 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeRequestQu
 }
 
 JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD2Activity_nativeGetUiStateMask(
-    JNIEnv* /*env*/, jobject /*thiz*/) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return 0;
     int mask = b.uiStateMask.load(std::memory_order_acquire);
     if (b.quitRequested.load(std::memory_order_acquire)) {
         mask |= kUiQuitRequested;
@@ -862,8 +915,9 @@ JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD2Activity_nativeGetUiStat
 }
 
 JNIEXPORT jboolean JNICALL Java_com_dinerdash_collection_DD2Activity_nativeIsPointInTextField(
-    JNIEnv* /*env*/, jobject /*thiz*/, jint gx, jint gy) {
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint gx, jint gy) {
     auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return JNI_FALSE;
     std::lock_guard<std::mutex> lk(b.mu);
     constexpr int kTouchPad = 16;
     for (uint32_t i = 0; i < b.tfCount; ++i) {
@@ -874,6 +928,15 @@ JNIEXPORT jboolean JNICALL Java_com_dinerdash_collection_DD2Activity_nativeIsPoi
         }
     }
     return JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL Java_com_dinerdash_collection_DD2Activity_nativeGetLastError(
+    JNIEnv* env, jobject /*thiz*/, jlong sessionId) {
+    auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return nullptr;
+    std::lock_guard<std::mutex> lk(b.mu);
+    if (b.lastError.empty()) return nullptr;
+    return env->NewStringUTF(b.lastError.c_str());
 }
 
 JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD2Activity_nativeFrameCount(

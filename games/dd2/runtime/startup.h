@@ -5,8 +5,9 @@
 #define DD2_MAX_FINDS 16
 #define DD2_MSG_CAP 256
 
-#define DD2_MAX_SURFACES 1024
+#define DD2_MAX_SURFACES 4096
 #define DD2_MAX_TEXTFIELDS 4
+#define DD2_ARENA_SIZE 0x38000000u
 
 typedef struct {
     int32_t x0, y0, x1, y1;

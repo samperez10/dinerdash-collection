@@ -3,6 +3,7 @@
 #include "startup.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #define CHECK(condition)                                                                                   \
     do {                                                                                                   \
@@ -468,8 +469,11 @@ void dd2_idle(DD2Process* process) {
         if (menu_frames == 400) {
             CHECK(frame_hash(mem, surface) != gameplay_action_hash);
             save_audit_frame("14_pause", mem, surface);
-            puts("DD2 audit pass 1 completed.");
-            longjmp(display_reached, 1);
+            puts("DD2 audit pass 1 completed; testing clean WM_QUIT shutdown...");
+            dd2_post_quit(process, 0);
+        }
+        if (menu_frames == 430) {
+            CHECK(0 && "WM_QUIT did not exit cleanly");
         }
     } else if (run_mode == 4) {
         // Audit Pass 2 (with persisted save from Pass 1):
@@ -503,8 +507,24 @@ void dd2_idle(DD2Process* process) {
         if (menu_frames == 116) {
             CHECK(frame_hash(mem, surface) != saved_menu_hash);
             save_audit_frame("16_quit_confirm", mem, surface);
-            puts("DD2 audit pass 2 completed.");
-            longjmp(display_reached, 1);
+        }
+        click_at(process, 495, 400, &menu_frames, 118); // Cancel Quit -> back to Main Menu
+        // Continue Story Mode with saved "FLO" profile (must skip entername!), play & restart Level 1
+        click_at(process, 155, 305, &menu_frames, 130); // Story Mode
+        if (menu_frames == 146) {
+            CHECK(!process->text_input_active);
+        }
+        click_at(process, 400, 570, &menu_frames, 148); // Play -> levelintro
+        click_at(process, 400, 515, &menu_frames, 196); // Let's Play -> gameplay
+        click_at(process, 715, 570, &menu_frames, 220); // Pause
+        click_at(process, 300, 395, &menu_frames, 234); // Restart Level
+        click_at(process, 400, 515, &menu_frames, 280); // Let's Play again
+        if (menu_frames == 310) {
+            puts("DD2 audit pass 2 (save reload + Story Mode + Restart + WM_QUIT) completed.");
+            dd2_post_quit(process, 0);
+        }
+        if (menu_frames == 340) {
+            CHECK(0 && "Audit pass 2 WM_QUIT did not exit cleanly");
         }
     }
 }
@@ -513,10 +533,11 @@ static void boot(DD2Process* process, const char* folder) {
     char* assets = realpath(folder, NULL);
     CHECK(assets);
     process->assets = assets;
+    process->exit_jump = &display_reached;
     if (setjmp(display_reached) == 0) {
         push32(&process->cpu, 0);
         recomp_dispatch(&process->cpu, DD2_EXE_ENTRY);
-        CHECK(0 && "EXE returned before graphics initialization");
+        CHECK(process->quit_posted && "EXE returned unexpectedly");
     }
     dd2_audio_destroy(process);
     dd2_files_close_all(process);
@@ -528,8 +549,8 @@ int main(int argc, char** argv) {
                           .sleep_ms_cap = UINT32_MAX,
                           .cpu = {.mxcsr = 0x1f80, .esp = 0x100000, .fpu_cw = 0x037f, .fpu_tags = 0xffff}};
     CpuContext* cpu = &process.cpu;
-    cpu->mem = calloc(DD2_DLL_IMAGE_BASE + DD2_DLL_IMAGE_SIZE, 1);
-    CHECK(cpu->mem);
+    cpu->mem = mmap(NULL, DD2_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(cpu->mem && cpu->mem != MAP_FAILED);
     load_image(cpu->mem + DD2_EXE_IMAGE_BASE, "exe/image.bin", DD2_EXE_IMAGE_SIZE);
     load_image(cpu->mem + DD2_DLL_IMAGE_BASE, "dll/image.bin", DD2_DLL_IMAGE_SIZE);
     strcpy((char*)cpu->mem + 0x60000, "C:\\DD2\\dinerdash2.exe");
@@ -593,7 +614,7 @@ int main(int argc, char** argv) {
         CHECK(argc == 1);
     }
     test_heap(cpu);
-    free(cpu->mem);
+    munmap(cpu->mem, DD2_ARENA_SIZE);
     puts("DD2 module and instruction checks passed.");
     return 0;
 }
