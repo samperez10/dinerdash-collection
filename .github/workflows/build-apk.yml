@@ -8,7 +8,7 @@ permissions:
   contents: write
 concurrency:
   group: collection-apk
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   apk:
@@ -47,7 +47,7 @@ jobs:
         run: |
           umask 077
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
-          gradle :app:assembleDebug --no-daemon
+          gradle :app:compileDebugKotlin :app:assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk dinerdash-collection-arm64.apk
           apk=dinerdash-collection-arm64.apk
           tools="$ANDROID_HOME/build-tools/34.0.0"
