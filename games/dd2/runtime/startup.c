@@ -96,6 +96,10 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
             fprintf(stderr, "load: %s\n", mem + first);
         cpu->last_error = 126;
         finish(cpu, 1, 0);
+    } else if (!strcmp(name, "WaitForSingleObject")) {
+        if (first <= 0x4000 || first > 0x4000 + process->mutex_count)
+            recomp_unimplemented(cpu, slot, "wait on unknown handle");
+        finish(cpu, 2, 0);
     } else if (!strcmp(name, "InterlockedExchange")) {
         uint32_t old = mem_rd32(mem, first);
         mem_wr32(mem, first, arg(cpu, 1));
@@ -313,6 +317,8 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
         // DirectSoundCreate on the headless test host: DSERR_NODRIVER.
         mem_wr32(cpu->mem, arg(cpu, 1), 0);
         finish(cpu, 3, 0x88780078u);
+    } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoInitialize")) {
+        finish(cpu, 1, 0);
     } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoCreateGuid")) {
         static const uint8_t guid[16] = {0x34, 0x43, 0x19, 0x51, 0x0d, 0x20, 0xb2, 0x41,
                                          0x8a, 0x37, 0xa0, 0xff, 0x80, 0x93, 0xaf, 0x62};

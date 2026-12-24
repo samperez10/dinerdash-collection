@@ -44,7 +44,7 @@ jobs:
           python tools/lift.py build/gamefiles -o generated
           python tools/check_bindings.py build/gamefiles --dispatch generated/dll/recomp_dispatch.c
           python tests/compare_simd.py generated
-      - name: Exercise DLL attach, EXE startup and DirectDraw handoff
+      - name: Exercise DLL attach, EXE startup and the first rendered frame
         env:
           CC: clang
         run: |

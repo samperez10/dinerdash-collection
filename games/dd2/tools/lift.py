@@ -367,8 +367,17 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
                     if op0.mem.base == 0 and op0.mem.index == 0 and disp in iat_map:
                         pass
                     elif op0.mem.scale == 4 and text_lo <= disp < text_hi:
-                        tgts = read_jump_table(disp)
-                        bias = 0
+                        # MSVC memmove indexes the last entry of an eight-way
+                        # backward copy table with the negated dword count.
+                        offset = insn.address - text_lo
+                        if (op0.mem.index == cx86.X86_REG_ECX
+                                and tdata[offset - 2:offset] == b"\xf7\xd9"
+                                and disp >= text_lo + 28):
+                            tgts = read_jump_table(disp - 28, max_entries=8)
+                            bias = -7
+                        else:
+                            tgts = read_jump_table(disp)
+                            bias = 0
                         if not tgts and text_lo <= disp + 4 < text_hi:
                             tgts = read_jump_table(disp + 4)
                             bias = 1

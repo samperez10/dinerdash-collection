@@ -64,3 +64,13 @@ The SIMD differential check compiles the emitted statements with the host compil
 Add `-DDD2_ASSETS="$game/assets"` when configuring CMake to enable the second CTest. Use an absolute path when configuring from a different directory. The workflow downloads the DD2 edition from the private assets-dd2 release and checks its digest.
 
 The host exercises DLL process attach, WinMain startup, the PlayFirst window title, the full strings.xml read and the request for IDirectDraw7. Set DD2_TRACE_IMPORTS=1 for a trace. The host supplies a single-threaded bootstrap environment, queues the two workers without scheduling them, reports no sound driver and holds game logs in temporary files. Its bounded allocation arena is reclaimed on process exit. This test ends before surface creation and requires no display.
+
+## M3 headless display
+
+With DD2_ASSETS configured, dd2_display continues through DirectDraw 7 and Direct3D 7 initialization, PFLib text calibration, texture loading and presentation. It skips uniform black frames and checks the first nonuniform 800×600 frame for red menu text and the blue loading message. To inspect it locally, run the following from games/dd2.
+
+```sh
+DD2_CAPTURE="$PWD/build/first.ppm" ctest --test-dir build -R dd2_display -V
+```
+
+The software renderer implements the startup subset of 32-bit surfaces, line lists and transformed triangle fans. It uses point sampling and source alpha blending. The initial capture shows text on black. Background artwork, later animation, input, persistence and Android rendering remain unverified. This test stops before the next palette request. No capture or game data is checked in.

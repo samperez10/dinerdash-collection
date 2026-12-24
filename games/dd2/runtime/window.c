@@ -65,6 +65,37 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 7, 1);
     } else if (!strcmp(name, "AdjustWindowRectEx")) {
         finish(cpu, 4, 1);
+    } else if (!strcmp(name, "SetRect")) {
+        for (int i = 0; i < 4; i++)
+            mem_wr32(cpu->mem, first + 4 * i, arg(cpu, i + 1));
+        finish(cpu, 5, 1);
+    } else if (!strcmp(name, "OffsetRect")) {
+        for (int i = 0; i < 4; i++) {
+            uint32_t at = first + 4 * i;
+            mem_wr32(cpu->mem, at, mem_rd32(cpu->mem, at) + arg(cpu, 1 + (i & 1)));
+        }
+        finish(cpu, 3, 1);
+    } else if (!strcmp(name, "CopyRect")) {
+        memmove(cpu->mem + first, cpu->mem + arg(cpu, 1), 16);
+        finish(cpu, 2, 1);
+    } else if (!strcmp(name, "ClientToScreen")) {
+        finish(cpu, 2, 1);
+    } else if (!strcmp(name, "PeekMessageA")) {
+        finish(cpu, 5, 0);
+    } else if (!strcmp(name, "SetClassLongA")) {
+        if ((int32_t)arg(cpu, 1) != -12)
+            recomp_unimplemented(cpu, slot, "class attribute");
+        finish(cpu, 3, 0);
+    } else if (!strcmp(name, "GetForegroundWindow") || !strcmp(name, "GetActiveWindow")) {
+        finish(cpu, 0, process->window_created ? WINDOW : 0);
+    } else if (!strcmp(name, "GetCursorPos")) {
+        mem_wr32(cpu->mem, first, process->width / 2);
+        mem_wr32(cpu->mem, first + 4, process->height / 2);
+        finish(cpu, 1, 1);
+    } else if (!strcmp(name, "GetWindow")) {
+        finish(cpu, 2, arg(cpu, 1) < 2 ? WINDOW : 0);
+    } else if (!strcmp(name, "MsgWaitForMultipleObjects")) {
+        finish(cpu, 5, 258); // WAIT_TIMEOUT
     } else {
         recomp_unimplemented(cpu, slot, name);
     }

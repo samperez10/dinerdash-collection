@@ -3,9 +3,25 @@
 #include <stdio.h>
 #define DD2_MAX_FILES 64
 
+#define DD2_MAX_SURFACES 256
+typedef struct {
+    uint32_t width, height, caps, pixels, refs, attachment;
+    bool alpha;
+} Surface;
+
 // One process and its main thread for the host initialization test.
 typedef struct {
     CpuContext cpu;
+    Surface surfaces[DD2_MAX_SURFACES];
+    uint32_t surface_count, next_pixel, primary, backbuffer, render_target;
+    bool test_graphics;
+    uint32_t render_state[256];
+    uint32_t texture_state[8][32];
+    uint32_t textures[8];
+    uint32_t viewport[6];
+    float transforms[6][16];
+    float material[17];
+    bool scene_active;
     const char* assets;
     FILE* files[DD2_MAX_FILES];
     bool is_log[DD2_MAX_FILES];
@@ -41,3 +57,6 @@ static inline void finish(CpuContext* cpu, unsigned count, uint32_t value) {
 bool dd2_file_call(DD2Process* process, const char* name);
 void dd2_user32(DD2Process* process, uint32_t slot, const char* name);
 void dd2_create_display(DD2Process* process);
+void dd2_display_init(DD2Process* process);
+
+void dd2_present(DD2Process* process, const Surface* surface);

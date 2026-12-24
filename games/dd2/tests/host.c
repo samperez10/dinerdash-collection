@@ -17,10 +17,6 @@ void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
     exit(1);
 }
 
-void recomp_dispatch_external(CpuContext* ctx, uint32_t va) {
-    recomp_unimplemented(ctx, va, "unknown dispatch target");
-}
-
 void recomp_cpuid(CpuContext* ctx) {
     // A single 32-bit CPU with an x87 FPU and no optional vector extensions.
     uint32_t leaf = ctx->eax;
@@ -108,6 +104,30 @@ static void test_scalar(CpuContext* ctx) {
 
 static jmp_buf display_reached;
 
+// MSVC's short backward copies branch via a negative index into a jump table.
+static void test_memmove(CpuContext* cpu) {
+    CpuContext saved = *cpu;
+    uint8_t expected[128];
+    const uint32_t base = 0x65000;
+    for (unsigned n = 0; n <= 64; ++n) {
+        for (unsigned dst = 8; dst <= 24; ++dst) {
+            for (unsigned i = 0; i < sizeof(expected); ++i)
+                expected[i] = (uint8_t)(i * 17);
+            memcpy(cpu->mem + base, expected, sizeof(expected));
+            memmove(expected + dst, expected + 16, n);
+            push32(cpu, n);
+            push32(cpu, base + 16);
+            push32(cpu, base + dst);
+            push32(cpu, 0);
+            recomp_dispatch(cpu, 0x10099bf0);
+            CHECK(cpu->eax == base + dst && cpu->esp == saved.esp - 12);
+            CHECK(!(cpu->eflags & RECOMP_FLAG_DF));
+            CHECK(!memcmp(expected, cpu->mem + base, sizeof(expected)));
+            *cpu = saved;
+        }
+    }
+}
+
 void dd2_create_display(DD2Process* process) {
     static const uint8_t iid[16] = {0xc0, 0x5e, 0xe6, 0x15, 0x9c, 0x3b, 0xd2, 0x11,
                                     0xb9, 0x2f, 0,    0x60, 0x97, 0x97, 0xea, 0x5b};
@@ -122,6 +142,46 @@ void dd2_create_display(DD2Process* process) {
     CHECK(!memcmp(cpu->mem + arg(cpu, 2), iid, sizeof(iid)));
     printf("%s reached DirectDraw 7 after reading %llu asset bytes.\n", process->title,
            (unsigned long long)process->asset_bytes);
+    if (!process->test_graphics)
+        longjmp(display_reached, 1);
+    dd2_display_init(process);
+}
+
+void dd2_present(DD2Process* process, const Surface* surface) {
+    CHECK(process->width == 800 && process->height == 600);
+    CHECK(surface->width == 800 && surface->height == 600);
+    uint8_t* mem = process->cpu.mem;
+    unsigned changed = 0, menu = 0, loading = 0;
+    uint32_t bg = mem_rd32(mem, surface->pixels);
+    for (unsigned i = 0; i < surface->width * surface->height; i++) {
+        uint32_t pixel = mem_rd32(mem, surface->pixels + i * 4);
+        unsigned x = i % 800, y = i / 800;
+        unsigned red = (pixel >> 16) & 255, blue = pixel & 255;
+        if ((pixel ^ bg) & 0xffffff)
+            changed++;
+        if (x < 300 && y >= 220 && y < 560 && red > blue + 16)
+            menu++;
+        if (x >= 300 && x < 520 && y >= 240 && y < 305 && blue > red + 16)
+            loading++;
+    }
+    if (!changed)
+        return;
+    printf("Presented 800x600 with %u pixels different from the corner after reading %llu bytes.\n",
+           changed, (unsigned long long)process->asset_bytes);
+    CHECK(changed > 10000 && process->asset_bytes > 900000);
+    CHECK(menu > 3000 && loading > 1000);
+    if (getenv("DD2_CAPTURE")) {
+        FILE* out = fopen(getenv("DD2_CAPTURE"), "wb");
+        CHECK(out);
+        fprintf(out, "P6\n800 600\n255\n");
+        for (unsigned i = 0; i < 800 * 600; i++) {
+            uint32_t rgb = mem_rd32(mem, surface->pixels + 4 * i);
+            fputc((rgb >> 16) & 255, out);
+            fputc((rgb >> 8) & 255, out);
+            fputc(rgb & 255, out);
+        }
+        CHECK(!fclose(out));
+    }
     longjmp(display_reached, 1);
 }
 
@@ -151,6 +211,7 @@ int main(int argc, char** argv) {
     strcpy((char*)cpu->mem + 0x60000, "C:\\DD2\\dinerdash2.exe");
     test_bindings(cpu);
     test_scalar(cpu);
+    test_memmove(cpu);
     cpu->fs0 = UINT32_MAX;
     cpu->teb_self = 0x50000;
     cpu->fpu_cw = 0x037f;
@@ -162,7 +223,8 @@ int main(int argc, char** argv) {
     recomp_dispatch(cpu, DD2_DLL_ENTRY);
     CHECK(cpu->eax && cpu->esp == 0x100000);
     puts("PFLib process attach passed.");
-    if (argc == 3 && !strcmp(argv[1], "--boot"))
+    process.test_graphics = argc == 3 && !strcmp(argv[1], "--display");
+    if (process.test_graphics || (argc == 3 && !strcmp(argv[1], "--boot")))
         boot(&process, argv[2]);
     else
         CHECK(argc == 1);
