@@ -17,3 +17,6 @@ cp games/dd2/generated/exe/image.bin inputs/assets/dd2/exe/image.bin
 cp games/dd2/generated/dll/image.bin inputs/assets/dd2/dll/image.bin
 rm -rf inputs/assets/dd2/assets
 cp -r "$dd2_game/assets" inputs/assets/dd2/assets
+
+# --- Authentic per-game launcher icons (built into ignored inputs/res) ---
+python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" inputs/res
