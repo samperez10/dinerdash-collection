@@ -23,6 +23,7 @@
 #include <setjmp.h>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #define MINIAUDIO_IMPLEMENTATION
@@ -401,6 +402,124 @@ void androidAssetClose(void* handle) {
     AAsset_close(static_cast<AAsset*>(handle));
 }
 
+struct DirEntry {
+    std::string name;
+    bool isDir = false;
+};
+
+struct DirIndex {
+    bool loaded = false;
+    std::unordered_map<std::string, std::vector<DirEntry>> byDir;
+};
+
+struct DirIter {
+    const std::vector<DirEntry>* entries = nullptr;
+    size_t idx = 0;
+    AAssetDir* fallbackDir = nullptr;
+};
+
+std::string normalizeDirKey(const std::string& raw) {
+    std::string s = toLowerCopy(raw);
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+    }
+    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+DirIndex& dd2DirIndex() {
+    static DirIndex idx;
+    return idx;
+}
+
+void ensureDirIndexLoaded(AAssetManager* mgr) {
+    auto& idx = dd2DirIndex();
+    if (idx.loaded || !mgr) return;
+    idx.loaded = true;
+    idx.byDir.clear();
+    AAsset* a = AAssetManager_open(mgr, "dd2/dir_index.txt", AASSET_MODE_BUFFER);
+    if (!a) return;
+    off64_t len = AAsset_getLength64(a);
+    if (len > 0) {
+        std::string text(static_cast<size_t>(len), '\0');
+        size_t got = 0;
+        while (got < text.size()) {
+            int r = AAsset_read(a, text.data() + got, text.size() - got);
+            if (r <= 0) break;
+            got += static_cast<size_t>(r);
+        }
+        text.resize(got);
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t eol = text.find('\n', pos);
+            if (eol == std::string::npos) eol = text.size();
+            size_t end = (eol > pos && text[eol - 1] == '\r') ? eol - 1 : eol;
+            if (end > pos + 2 && text[pos + 1] == '\t') {
+                bool isDir = (text[pos] == 'D');
+                size_t tab2 = text.find('\t', pos + 2);
+                if (tab2 != std::string::npos && tab2 < end) {
+                    std::string dirKey = normalizeDirKey(text.substr(pos + 2, tab2 - (pos + 2)));
+                    std::string name = text.substr(tab2 + 1, end - (tab2 + 1));
+                    if (!name.empty()) {
+                        idx.byDir[dirKey].push_back(DirEntry{std::move(name), isDir});
+                    }
+                }
+            }
+            pos = eol + 1;
+        }
+    }
+    AAsset_close(a);
+}
+
+void* androidAssetOpenDir(void* userdata, const char* relDir) {
+    auto* mgr = static_cast<AAssetManager*>(userdata);
+    if (!mgr) return nullptr;
+    ensureDirIndexLoaded(mgr);
+    std::string key = normalizeDirKey(relDir ? relDir : "");
+    auto& idx = dd2DirIndex();
+    if (!idx.byDir.empty()) {
+        auto it = idx.byDir.find(key);
+        if (it == idx.byDir.end() || it->second.empty()) return nullptr;
+        auto* iter = new DirIter();
+        iter->entries = &it->second;
+        return iter;
+    }
+    std::string full = key.empty() ? std::string("dd2/assets") : (std::string("dd2/assets/") + key);
+    AAssetDir* d = AAssetManager_openDir(mgr, full.c_str());
+    if (!d) return nullptr;
+    auto* iter = new DirIter();
+    iter->fallbackDir = d;
+    return iter;
+}
+
+bool androidAssetReadDir(void* dirHandle, char* nameOut, size_t nameCap, bool* isDir) {
+    auto* iter = static_cast<DirIter*>(dirHandle);
+    if (!iter || !nameOut || nameCap == 0) return false;
+    if (iter->entries) {
+        if (iter->idx >= iter->entries->size()) return false;
+        const DirEntry& e = (*iter->entries)[iter->idx++];
+        snprintf(nameOut, nameCap, "%s", e.name.c_str());
+        if (isDir) *isDir = e.isDir;
+        return true;
+    }
+    if (iter->fallbackDir) {
+        const char* fn = AAssetDir_getNextFileName(iter->fallbackDir);
+        if (!fn) return false;
+        snprintf(nameOut, nameCap, "%s", fn);
+        if (isDir) *isDir = false;
+        return true;
+    }
+    return false;
+}
+
+void androidAssetCloseDir(void* dirHandle) {
+    auto* iter = static_cast<DirIter*>(dirHandle);
+    if (!iter) return;
+    if (iter->fallbackDir) AAssetDir_close(iter->fallbackDir);
+    delete iter;
+}
+
 int androidAssetStat(void* userdata, const char* relPath) {
     auto* mgr = static_cast<AAssetManager*>(userdata);
     if (!mgr || !relPath) return 0;
@@ -584,6 +703,9 @@ void gameThreadMain(uint64_t mySessionId) {
     ops.size = androidAssetSize;
     ops.close = androidAssetClose;
     ops.stat = androidAssetStat;
+    ops.opendir = androidAssetOpenDir;
+    ops.readdir = androidAssetReadDir;
+    ops.closedir = androidAssetCloseDir;
 
     auto* proc = static_cast<DD2Process*>(calloc(1, sizeof(DD2Process)));
     proc->heap_next = 0x01000000u;

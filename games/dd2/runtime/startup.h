@@ -1,8 +1,8 @@
 #pragma once
 #include "recomp_runtime.h"
 #include <stdio.h>
-#define DD2_MAX_FILES 64
-#define DD2_MAX_FINDS 16
+#define DD2_MAX_FILES 1024
+#define DD2_MAX_FINDS 32
 #define DD2_MSG_CAP 256
 
 #define DD2_MAX_SURFACES 4096
@@ -28,6 +28,7 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool is_asset_custom;
     char dir[1024];
     char pattern[256];
     void* dirp;
@@ -44,6 +45,10 @@ typedef struct DD2AssetOps {
     void (*close)(void* handle);
     // Returns 0 if missing, 1 if regular file, 2 if directory.
     int (*stat)(void* userdata, const char* rel_path);
+    // Optional directory enumeration for FindFirstFileA/FindNextFileA on assets/*.
+    void* (*opendir)(void* userdata, const char* rel_dir);
+    bool (*readdir)(void* dir_handle, char* name_out, size_t name_cap, bool* is_dir);
+    void (*closedir)(void* dir_handle);
 } DD2AssetOps;
 
 typedef enum {

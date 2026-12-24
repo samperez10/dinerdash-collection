@@ -286,50 +286,73 @@ void dd2_idle(DD2Process* process) {
         if (menu_frames == 386) {
             CHECK(frame_hash(mem, surface) != gameplay_start_hash);
             save_audit_frame("14_pause", mem, surface);
-            puts("DD3 audit pass 1 completed; testing clean WM_QUIT shutdown...");
+        }
+        // Regression test: Quit -> Yes -> Story Mode -> Play -> Let's Play again
+        // (previously exhausted 64 file handles, wiped prefs.dat, and crashed at 0x00000000)
+        click_at(process, 494, 418, &menu_frames, 390); // Quit from Pause
+        click_at(process, 300, 390, &menu_frames, 406); // Confirm Yes
+        click_at(process, 620, 225, &menu_frames, 430); // Story Mode -> Map
+        click_at(process, 400, 575, &menu_frames, 448); // Play -> LevelIntro
+        click_at(process, 400, 515, &menu_frames, 498); // Let's Play -> Gameplay (replay)
+        if (menu_frames == 540) {
+            CHECK(frame_hash(mem, surface) != menu_hash);
+            save_audit_frame("14b_replay_gameplay", mem, surface);
+            puts("DD3 audit pass 1 (including replay loop) completed; testing clean WM_QUIT shutdown...");
             dd2_post_quit(process, 0);
         }
-        if (menu_frames == 420) {
+        if (menu_frames == 575) {
             CHECK(0 && "DD3 WM_QUIT did not exit cleanly");
         }
     } else if (run_mode == 4) {
-        static uint64_t saved_menu_hash = 0;
+        static uint64_t saved_menu_hash = 0, closet_hash = 0;
         if (menu_frames == 8) {
             saved_menu_hash = frame_hash(mem, surface);
             save_audit_frame("02b_mainmenu_saved", mem, surface);
         }
-        // Flo's Closet -> Back
+        // Flo's Closet -> dismiss welcome tip -> cycle arrows & Shuffle -> verify outfit changes -> Done (SaveOutfit)
         click_at(process, 620, 320, &menu_frames, 12);  // Flo's Closet
-        if (menu_frames == 32) {
-            CHECK(frame_hash(mem, surface) != saved_menu_hash);
+        click_at(process, 400, 495, &menu_frames, 34);  // Dismiss welcome tip OK
+        if (menu_frames == 50) {
+            closet_hash = frame_hash(mem, surface);
+            CHECK(closet_hash != saved_menu_hash);
             save_audit_frame("08b_floscloset", mem, surface);
         }
-        click_at(process, 400, 500, &menu_frames, 34);  // Dismiss tip if shown
-        click_at(process, 200, 575, &menu_frames, 44);  // Back from Flo's Closet
+        click_at(process, 268, 108, &menu_frames, 54);  // Accessory right arrow
+        click_at(process, 268, 298, &menu_frames, 64);  // Apron right arrow
+        click_at(process, 268, 478, &menu_frames, 74);  // Shoes right arrow
+        click_at(process, 678, 148, &menu_frames, 84);  // Top right arrow
+        click_at(process, 678, 368, &menu_frames, 94);  // Bottom right arrow
+        click_at(process, 400, 575, &menu_frames, 106); // Shuffle 1
+        click_at(process, 400, 575, &menu_frames, 118); // Shuffle 2
+        if (menu_frames == 132) {
+            CHECK(frame_hash(mem, surface) != closet_hash);
+            save_audit_frame("08c_floscloset_shuffled", mem, surface);
+        }
+        click_at(process, 570, 575, &menu_frames, 136); // Done (SaveOutfit -> Main Menu)
 
         // Change Player -> OK
-        click_at(process, 215, 578, &menu_frames, 56);  // Change Player
-        if (menu_frames == 70) save_audit_frame("08_chooseplayer", mem, surface);
-        click_at(process, 495, 505, &menu_frames, 72);  // OK/Cancel Choose Player
+        click_at(process, 215, 578, &menu_frames, 156); // Change Player
+        if (menu_frames == 170) save_audit_frame("08_chooseplayer", mem, surface);
+        click_at(process, 495, 505, &menu_frames, 172); // OK/Cancel Choose Player
 
         // Endless Shift -> Back
-        click_at(process, 620, 260, &menu_frames, 86);  // Endless Shift
-        if (menu_frames == 104) save_audit_frame("15_endless", mem, surface);
-        click_at(process, 715, 25, &menu_frames, 106);  // Back from Endless Map
+        click_at(process, 620, 260, &menu_frames, 186); // Endless Shift
+        if (menu_frames == 204) save_audit_frame("15_endless", mem, surface);
+        click_at(process, 715, 25, &menu_frames, 206);  // Back from Endless Map
 
         // Quit Confirm -> Cancel
-        click_at(process, 620, 475, &menu_frames, 120); // Quit
-        if (menu_frames == 134) save_audit_frame("16_quit_confirm", mem, surface);
-        click_at(process, 495, 400, &menu_frames, 136); // Cancel Quit
+        click_at(process, 620, 475, &menu_frames, 220); // Quit
+        if (menu_frames == 234) save_audit_frame("16_quit_confirm", mem, surface);
+        click_at(process, 495, 400, &menu_frames, 236); // Cancel Quit
 
         // Story Mode with persisted "FLO" profile -> must skip entername!
-        click_at(process, 620, 225, &menu_frames, 148); // Story Mode
-        if (menu_frames == 164) {
+        click_at(process, 620, 225, &menu_frames, 248); // Story Mode
+        if (menu_frames == 264) {
             CHECK(!process->text_input_active);
             puts("DD3 audit pass 2 (save persistence + Flo's Closet + Story Mode reload) completed.");
             dd2_post_quit(process, 0);
         }
-        if (menu_frames == 195) {
+        if (menu_frames == 295) {
             CHECK(0 && "DD3 audit pass 2 WM_QUIT did not exit cleanly");
         }
     }

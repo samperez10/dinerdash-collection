@@ -76,10 +76,12 @@ jobs:
           unzip -t "$apk" assets/game/main.dcr
           unzip -t "$apk" lib/arm64-v8a/libdinerdash.so
           unzip -t "$apk" assets/dd2/assets/strings.xml
+          unzip -t "$apk" assets/dd2/dir_index.txt
           unzip -t "$apk" assets/dd2/exe/image.bin
           unzip -t "$apk" assets/dd2/dll/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash2.so
           unzip -t "$apk" assets/dd3/assets/strings.xml
+          unzip -t "$apk" assets/dd3/dir_index.txt
           unzip -t "$apk" assets/dd3/exe/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash3.so
       - name: Verify DD1 runtime and Level 1

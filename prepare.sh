@@ -25,5 +25,25 @@ cp games/dd3/generated/exe/image.bin inputs/assets/dd3/exe/image.bin
 rm -rf inputs/assets/dd3/assets
 cp -r "$dd3_game/assets" inputs/assets/dd3/assets
 
+# --- Asset directory indexes for Android AAssetManager FindFirstFileA ---
+python3 - <<'PY'
+import os
+from pathlib import Path
+for tag in ("dd2", "dd3"):
+    root = Path("inputs/assets") / tag / "assets"
+    lines = []
+    for cur, dirs, files in os.walk(root):
+        dirs.sort()
+        files.sort()
+        rel = Path(cur).relative_to(root).as_posix()
+        if rel == ".":
+            rel = ""
+        for d in dirs:
+            lines.append(f"D\t{rel}\t{d}\n")
+        for f in files:
+            lines.append(f"F\t{rel}\t{f}\n")
+    (Path("inputs/assets") / tag / "dir_index.txt").write_text("".join(lines), encoding="utf-8")
+PY
+
 # --- Authentic per-game launcher icons (built into ignored inputs/res) ---
 python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" inputs/res
