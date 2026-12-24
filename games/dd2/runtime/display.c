@@ -1009,6 +1009,8 @@ void recomp_dispatch_external(CpuContext* cpu, uint32_t va) {
         d3d_method((DD2Process*)cpu, (va - D3D_METHODS) / 4);
     else if (va - DEVICE_METHODS < 256 && !(va & 3))
         device_method((DD2Process*)cpu, (va - DEVICE_METHODS) / 4);
+    else if (dd2_audio_dispatch((DD2Process*)cpu, va))
+        return;
     else
         recomp_unimplemented(cpu, va, "unknown dispatch target");
 }

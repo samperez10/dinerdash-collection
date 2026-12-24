@@ -210,7 +210,7 @@ void dd2_create_display(DD2Process* process) {
     dd2_display_init(process);
 }
 
-static int run_mode = 0; // 0=bindings, 1=boot, 2=display, 3=playtest, 4=audit
+static int run_mode = 0; // 0=bindings, 1=boot, 2=display, 3=playtest, 4=audit2, 5=audio
 static const char* audit_dir = NULL;
 static unsigned menu_frames = 0;
 static bool menu_ready = false;
@@ -322,7 +322,7 @@ void dd2_present(DD2Process* process, const Surface* surface) {
 }
 
 void dd2_idle(DD2Process* process) {
-    if (!menu_ready || (run_mode != 3 && run_mode != 4))
+    if (!menu_ready || (run_mode != 3 && run_mode != 4 && run_mode != 5))
         return;
     // Advance simulated game clock ~33ms per idle pump so animations & customers progress quickly.
     process->time_offset_ms += 33;
@@ -331,6 +331,54 @@ void dd2_idle(DD2Process* process) {
     const uint8_t* mem = process->cpu.mem;
     if (!surface)
         return;
+
+    if (run_mode == 5) {
+        // Audio streaming & mute test: mix 1470 stereo 44.1kHz frames (~33.3ms) per tick.
+        static uint64_t music_nonzero = 0, refill_nonzero = 0, muted_nonzero = 0;
+        static int32_t music_peak = 0, refill_peak = 0, muted_peak = 0;
+        int16_t pcm[1470 * 2];
+        dd2_audio_mix(process, pcm, 1470, 44100);
+        uint64_t nz = 0;
+        int32_t pk = 0;
+        for (int i = 0; i < 1470 * 2; i++) {
+            int32_t v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+            if (v > 0)
+                nz++;
+            if (v > pk)
+                pk = v;
+        }
+        if (menu_frames <= 45) {
+            music_nonzero += nz;
+            if (pk > music_peak)
+                music_peak = pk;
+        } else if (menu_frames <= 105) {
+            // 1.5s .. 3.5s: beyond the initial 2s buffer, verifying streaming Ogg refill!
+            refill_nonzero += nz;
+            if (pk > refill_peak)
+                refill_peak = pk;
+        } else if (menu_frames >= 120 && menu_frames <= 135) {
+            muted_nonzero += nz;
+            if (pk > muted_peak)
+                muted_peak = pk;
+        }
+        // Trigger button click SFX at frame 20 (Options) and frame 108 (pause audio mixer).
+        click_at(process, 245, 395, &menu_frames, 20);
+        click_at(process, 480, 445, &menu_frames, 36);
+        if (menu_frames == 110)
+            dd2_audio_set_paused(process, true);
+        if (menu_frames == 136) {
+            printf("Audio mix stats: initial nz=%llu peak=%d, refill nz=%llu peak=%d, paused nz=%llu peak=%d\n",
+                   (unsigned long long)music_nonzero, music_peak,
+                   (unsigned long long)refill_nonzero, refill_peak,
+                   (unsigned long long)muted_nonzero, muted_peak);
+            CHECK(music_nonzero > 40000 && music_peak > 1000);
+            CHECK(refill_nonzero > 40000 && refill_peak > 1000);
+            CHECK(muted_nonzero == 0 && muted_peak == 0);
+            puts("DD2 DirectSound audio streaming and mixer test passed.");
+            longjmp(display_reached, 1);
+        }
+        return;
+    }
 
     if (run_mode == 3) {
         // Audit Pass 1: Options -> Credits -> Help -> High Scores -> Story Mode -> Enter Name "FLO"
@@ -441,6 +489,7 @@ static void boot(DD2Process* process, const char* folder) {
         recomp_dispatch(&process->cpu, DD2_EXE_ENTRY);
         CHECK(0 && "EXE returned before graphics initialization");
     }
+    dd2_audio_destroy(process);
     dd2_files_close_all(process);
     free(assets);
 }
@@ -478,9 +527,15 @@ int main(int argc, char** argv) {
         run_mode = 2;
         process.test_graphics = true;
         boot(&process, argv[2]);
+    } else if (argc == 3 && !strcmp(argv[1], "--audio")) {
+        run_mode = 5;
+        process.test_graphics = true;
+        process.audio_enabled = true;
+        boot(&process, argv[2]);
     } else if ((argc == 4 || argc == 5) && (!strcmp(argv[1], "--playtest") || !strcmp(argv[1], "--audit1"))) {
         run_mode = 3;
         process.test_graphics = true;
+        process.audio_enabled = true;
         process.save_dir = argv[3];
         if (argc == 5)
             audit_dir = argv[4];

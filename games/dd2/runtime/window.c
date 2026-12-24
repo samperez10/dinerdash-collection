@@ -291,6 +291,7 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
             mem_wr32(mem, lpmsg + 24, (uint32_t)m.y);
             finish(cpu, 5, 1);
         } else {
+            dd2_audio_tick(process);
             finish(cpu, 5, 0);
         }
     } else if (!strcmp(name, "TranslateMessage")) {
@@ -330,6 +331,7 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
     } else if (!strcmp(name, "FindWindowA")) {
         finish(cpu, 2, 0);
     } else if (!strcmp(name, "MsgWaitForMultipleObjects")) {
+        dd2_audio_tick(process);
         dd2_idle(process);
         finish(cpu, 5, process->msg_count ? 0u : 258u);
     } else if (!strcmp(name, "SystemParametersInfoA")) {

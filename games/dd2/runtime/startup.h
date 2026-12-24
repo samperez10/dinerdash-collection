@@ -123,6 +123,14 @@ void dd2_present(DD2Process* process, const Surface* surface);
 void dd2_idle(DD2Process* process);
 const Surface* dd2_primary_surface(DD2Process* process);
 
+// DirectSound 7 audio subsystem (audio.c)
+void dd2_audio_create(DD2Process* process);
+bool dd2_audio_dispatch(DD2Process* process, uint32_t va);
+void dd2_audio_tick(DD2Process* process);
+void dd2_audio_mix(DD2Process* process, int16_t* out_stereo, uint32_t frame_count, uint32_t out_sample_rate);
+void dd2_audio_set_paused(DD2Process* process, bool paused);
+void dd2_audio_destroy(DD2Process* process);
+
 // Message queue helpers (called by host tests or Android JNI)
 bool dd2_post_msg(DD2Process* process, uint32_t message, uint32_t wparam, uint32_t lparam, int32_t x, int32_t y);
 void dd2_post_mouse_move(DD2Process* process, int32_t x, int32_t y);

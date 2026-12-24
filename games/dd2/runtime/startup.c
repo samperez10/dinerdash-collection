@@ -526,9 +526,7 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
     if (!strcasecmp(dll, "ddraw.dll") && !strcmp(name, "DirectDrawCreateEx")) {
         dd2_create_display(process);
     } else if (!strcasecmp(dll, "dsound.dll") && !strcmp(name, "ord_1")) {
-        // DirectSoundCreate on the headless test host until M5 audio is wired: DSERR_NODRIVER.
-        mem_wr32(cpu->mem, arg(cpu, 1), 0);
-        finish(cpu, 3, 0x88780078u);
+        dd2_audio_create(process);
     } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoInitialize")) {
         finish(cpu, 1, 0);
     } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoCreateGuid")) {
