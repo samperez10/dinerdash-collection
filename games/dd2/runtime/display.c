@@ -177,13 +177,18 @@ static void d3d_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, 0);
         break;
     }
-    case 4: // CreateDevice
-        lookup(process, arg(cpu, 2));
+    case 4: { // CreateDevice
+        Surface* rt = lookup(process, arg(cpu, 2));
         process->render_target = arg(cpu, 2);
+        process->viewport[0] = 0;
+        process->viewport[1] = 0;
+        process->viewport[2] = rt->width;
+        process->viewport[3] = rt->height;
         object(mem, DEVICE_OBJECT, DEVICE_TABLE, DEVICE_METHODS);
         mem_wr32(mem, arg(cpu, 3), DEVICE_OBJECT);
         finish(cpu, 4, 0);
         break;
+    }
     case 6: { // EnumZBufferFormats
         memset(mem + MODE_DESC, 0, 32);
         mem_wr32(mem, MODE_DESC, 32);
@@ -256,9 +261,32 @@ static inline uint32_t modulate_pixel(uint32_t sample, uint32_t diffuse) {
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+static inline void viewport_clip(const DD2Process* p, const Surface* dst,
+                                 int* cx0, int* cy0, int* cx1, int* cy1) {
+    int vx0 = 0, vy0 = 0, vx1 = (int)dst->width - 1, vy1 = (int)dst->height - 1;
+    if (p->viewport[2] > 0 && p->viewport[3] > 0) {
+        int x0 = (int)p->viewport[0];
+        int y0 = (int)p->viewport[1];
+        int x1 = x0 + (int)p->viewport[2] - 1;
+        int y1 = y0 + (int)p->viewport[3] - 1;
+        if (x0 > vx0) vx0 = x0;
+        if (y0 > vy0) vy0 = y0;
+        if (x1 < vx1) vx1 = x1;
+        if (y1 < vy1) vy1 = y1;
+    }
+    *cx0 = vx0;
+    *cy0 = vy0;
+    *cx1 = vx1;
+    *cy1 = vy1;
+}
+
 static void draw_lines(DD2Process* process, uint32_t address, uint32_t count) {
     uint8_t* mem = process->cpu.mem;
     Surface* surface = lookup(process, process->render_target);
+    int cx0, cy0, cx1, cy1;
+    viewport_clip(process, surface, &cx0, &cy0, &cx1, &cy1);
+    if (cx0 > cx1 || cy0 > cy1)
+        return;
     bool blend_on = process->render_state[27] != 0;
     uint32_t dest_blend = process->render_state[20];
     for (uint32_t i = 0; i + 1 < count; i += 2, address += 64) {
@@ -269,11 +297,11 @@ static void draw_lines(DD2Process* process, uint32_t address, uint32_t count) {
         uint32_t color = mem_rd32(mem, address + 16);
         int n = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
         for (int step = 0; step < n; step++) {
-            uint32_t px = (uint32_t)(x + (int)round((double)dx * step / n));
-            uint32_t py = (uint32_t)(y + (int)round((double)dy * step / n));
-            if (px >= surface->width || py >= surface->height)
+            int px = x + (int)round((double)dx * step / n);
+            int py = y + (int)round((double)dy * step / n);
+            if (px < cx0 || px > cx1 || py < cy0 || py > cy1)
                 continue;
-            uint32_t dst = surface->pixels + 4 * (px + py * surface->width);
+            uint32_t dst = surface->pixels + 4 * ((uint32_t)px + (uint32_t)py * surface->width);
             mem_wr32(mem, dst, blend_pixel(color, mem_rd32(mem, dst), blend_on, dest_blend));
         }
     }
@@ -341,14 +369,16 @@ static bool draw_quad_fast(DD2Process* p, const Vertex v[4]) {
     if (blend_on && (diff >> 24) == 0)
         return true;
 
+    int cx0, cy0, cx1, cy1;
+    viewport_clip(p, dst, &cx0, &cy0, &cx1, &cy1);
     int ix0 = (int)ceilf(x0);
     int iy0 = (int)ceilf(y0);
     int ix1 = (int)ceilf(x1) - 1;
     int iy1 = (int)ceilf(y1) - 1;
-    if (ix0 < 0) ix0 = 0;
-    if (iy0 < 0) iy0 = 0;
-    if (ix1 >= (int)dst->width) ix1 = (int)dst->width - 1;
-    if (iy1 >= (int)dst->height) iy1 = (int)dst->height - 1;
+    if (ix0 < cx0) ix0 = cx0;
+    if (iy0 < cy0) iy0 = cy0;
+    if (ix1 > cx1) ix1 = cx1;
+    if (iy1 > cy1) iy1 = cy1;
     if (ix0 > ix1 || iy0 > iy1)
         return true;
 
@@ -439,10 +469,12 @@ static void triangle(DD2Process* p, Vertex a, Vertex b, Vertex c) {
         b = t;
         area = -area;
     }
-    int x0 = (int)ceilf(fmaxf(0, fminf(a.x, fminf(b.x, c.x))));
-    int y0 = (int)ceilf(fmaxf(0, fminf(a.y, fminf(b.y, c.y))));
-    int x1 = (int)floorf(fminf((float)(dst->width - 1), fmaxf(a.x, fmaxf(b.x, c.x))));
-    int y1 = (int)floorf(fminf((float)(dst->height - 1), fmaxf(a.y, fmaxf(b.y, c.y))));
+    int cx0, cy0, cx1, cy1;
+    viewport_clip(p, dst, &cx0, &cy0, &cx1, &cy1);
+    int x0 = (int)ceilf(fmaxf((float)cx0, fminf(a.x, fminf(b.x, c.x))));
+    int y0 = (int)ceilf(fmaxf((float)cy0, fminf(a.y, fminf(b.y, c.y))));
+    int x1 = (int)floorf(fminf((float)cx1, fmaxf(a.x, fmaxf(b.x, c.x))));
+    int y1 = (int)floorf(fminf((float)cy1, fmaxf(a.y, fmaxf(b.y, c.y))));
     if (x0 > x1 || y0 > y1)
         return;
 
@@ -523,11 +555,16 @@ static void device_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, 0);
         break;
     }
-    case 8: // SetRenderTarget
-        lookup(process, arg(cpu, 1));
+    case 8: { // SetRenderTarget
+        Surface* rt = lookup(process, arg(cpu, 1));
         process->render_target = arg(cpu, 1);
+        process->viewport[0] = 0;
+        process->viewport[1] = 0;
+        process->viewport[2] = rt->width;
+        process->viewport[3] = rt->height;
         finish(cpu, 3, 0);
         break;
+    }
     case 9: // GetRenderTarget
         lookup(process, process->render_target)->refs++;
         mem_wr32(mem, arg(cpu, 1), process->render_target);
@@ -543,9 +580,14 @@ static void device_method(DD2Process* process, uint32_t method) {
             Surface* target = lookup(process, process->render_target);
             if (arg(cpu, 1))
                 recomp_unimplemented(cpu, method, "partial clear");
+            int cx0, cy0, cx1, cy1;
+            viewport_clip(process, target, &cx0, &cy0, &cx1, &cy1);
             uint32_t color = arg(cpu, 4);
-            for (uint32_t i = 0; i < target->width * target->height; ++i)
-                mem_wr32(mem, target->pixels + 4 * i, color);
+            for (int y = cy0; y <= cy1; ++y) {
+                uint32_t* row = (uint32_t*)(mem + target->pixels) + (size_t)y * target->width;
+                for (int x = cx0; x <= cx1; ++x)
+                    row[x] = color;
+            }
         }
         finish(cpu, 7, 0);
         break;
@@ -796,7 +838,7 @@ static void display_method(DD2Process* process, uint32_t method) {
             Surface* target = lookup(process, address);
             uint32_t ptr = mem_rd32(mem, first + 36), stride = mem_rd32(mem, first + 16);
             uint32_t bytes = w * (target->indexed ? 1 : 4);
-            if (!ptr || stride < bytes || (uint64_t)ptr + (uint64_t)stride * (h - 1) + bytes > HEAP_LIMIT)
+            if (!ptr || stride < bytes || (uint64_t)ptr + (uint64_t)stride * (h - 1) + bytes > PIXEL_LIMIT)
                 recomp_unimplemented(cpu, ptr, "invalid upload bounds");
             for (uint32_t y = 0; y < h; y++)
                 memcpy(mem + target->pixels + y * pitch(target), mem + ptr + y * stride, bytes);
@@ -843,6 +885,23 @@ static void display_method(DD2Process* process, uint32_t method) {
         Surface mode = {.width = process->width, .height = process->height};
         describe(mem, first, &mode);
         finish(cpu, 2, 0);
+        break;
+    }
+    case 22: // WaitForVerticalBlank
+        finish(cpu, 3, 0);
+        break;
+    case 25: // RestoreAllSurfaces
+    case 26: // TestCooperativeLevel
+        finish(cpu, 1, 0);
+        break;
+    case 27: { // GetDeviceIdentifier(this, LPDDDEVICEIDENTIFIER2 lpdddi, DWORD dwFlags)
+        uint32_t out = arg(cpu, 1);
+        if (out) {
+            memset(mem + out, 0, 1072);
+            strcpy((char*)mem + out, "ddraw.dll");
+            strcpy((char*)mem + out + 512, "PlayFirst Software Display");
+        }
+        finish(cpu, 3, 0);
         break;
     }
     case 23: // GetAvailableVidMem
@@ -929,7 +988,8 @@ static void surface_method(DD2Process* process, uint32_t method) {
         uint32_t bottom = first ? mem_rd32(cpu->mem, first + 12) : surface->height;
         if (right > surface->width || bottom > surface->height || left > right || top > bottom)
             recomp_unimplemented(cpu, method, "invalid fill bounds");
-        if (arg(cpu, 2) && !(arg(cpu, 4) & ~0x01000000u)) {
+        uint32_t flags = arg(cpu, 4);
+        if (arg(cpu, 2) && !(flags & ~0x09008000u)) {
             Surface* src = lookup(process, arg(cpu, 2));
             uint32_t rect = arg(cpu, 3);
             uint32_t sx = rect ? mem_rd32(cpu->mem, rect) : 0;
@@ -939,7 +999,26 @@ static void surface_method(DD2Process* process, uint32_t method) {
             if (src == surface || ex > src->width || ey > src->height || sx > ex || sy > ey ||
                 ex - sx != right - left || ey - sy != bottom - top)
                 recomp_unimplemented(cpu, method, "unsupported copy bounds");
-            copy_rect(process, surface, left, top, src, sx, sy, ex - sx, ey - sy);
+            if (process->hide_cursor && src->is_cursor) {
+                finish(cpu, 6, 0);
+                break;
+            }
+            if ((flags & 0x8000u) && src->has_colorkey && !src->indexed && !surface->indexed) {
+                uint32_t lo = src->colorkey_lo & 0x00ffffffu;
+                uint32_t hi = src->colorkey_hi & 0x00ffffffu;
+                uint32_t w = ex - sx, h = ey - sy;
+                for (uint32_t r = 0; r < h; r++) {
+                    uint32_t* out = (uint32_t*)(cpu->mem + surface->pixels + (top + r) * pitch(surface)) + left;
+                    const uint32_t* in = (const uint32_t*)(cpu->mem + src->pixels + (sy + r) * pitch(src)) + sx;
+                    for (uint32_t c = 0; c < w; c++) {
+                        uint32_t rgb = in[c] & 0x00ffffffu;
+                        if (rgb < lo || rgb > hi)
+                            out[c] = in[c];
+                    }
+                }
+            } else {
+                copy_rect(process, surface, left, top, src, sx, sy, ex - sx, ey - sy);
+            }
             finish(cpu, 6, 0);
             break;
         }
@@ -971,16 +1050,23 @@ static void surface_method(DD2Process* process, uint32_t method) {
     }
     case 11: { // Flip
         Surface* back = lookup(process, process->backbuffer);
-        uint32_t pixels = back->pixels;
-        back->pixels = surface->pixels;
-        surface->pixels = pixels;
         if (arg(cpu, 0) != process->primary)
             recomp_unimplemented(cpu, method, "non-primary flip");
+        // Copy backbuffer -> primary so backbuffer retains the last frame for incremental
+        // dirty-rect UI updates (e.g. DD3's blinking TextEdit and slider controls).
+        if (back->width == surface->width && back->height == surface->height && back->indexed == surface->indexed) {
+            memcpy(cpu->mem + surface->pixels, cpu->mem + back->pixels, pitch(surface) * surface->height);
+        } else {
+            uint32_t pixels = back->pixels;
+            back->pixels = surface->pixels;
+            surface->pixels = pixels;
+        }
         process->text_input_active = process->frame_saw_textfield;
-        // dinerdash2.exe CursorManager singleton at 0x0045cbd8: offset +0x28 holds
+        // CursorManager singleton (e.g. 0x0045cbd8 in DD2): offset +0x28 holds
         // the active cursor ID (0=arrow, 1=open, 2=grab when holding a customer party).
-        // Gate on left mouse button held because DD2 only resets cursor ID on next MouseMove.
-        uint32_t cursor_mgr = mem_rd32(cpu->mem, 0x0045cbd8u);
+        // Gate on left mouse button held because PFLib only resets cursor ID on next MouseMove.
+        uint32_t cm_va = process->cfg.custom_cfg ? process->cfg.cursor_mgr_va : 0x0045cbd8u;
+        uint32_t cursor_mgr = cm_va ? mem_rd32(cpu->mem, cm_va) : 0u;
         process->dragging_party = ((process->mouse_buttons & 1u) != 0) &&
                                   cursor_mgr >= 0x01000000u && cursor_mgr + 0x2cu <= process->heap_next &&
                                   mem_rd32(cpu->mem, cursor_mgr + 0x28u) == 2u;
@@ -1008,6 +1094,17 @@ static void surface_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, attached ? 0 : 0x887600ffu);
         break;
     }
+    case 13: // GetBltStatus
+    case 18: // GetFlipStatus
+        finish(cpu, 2, 0);
+        break;
+    case 14: // GetCaps
+        if (first) {
+            memset(cpu->mem + first, 0, 16);
+            mem_wr32(cpu->mem, first, surface->caps);
+        }
+        finish(cpu, 2, 0);
+        break;
     case 20: // GetPalette
         if (surface->palette)
             process->palettes[palette_index(process, surface->palette)].refs++;
@@ -1031,8 +1128,24 @@ static void surface_method(DD2Process* process, uint32_t method) {
         finish(cpu, 2, 0);
         break;
     case 24:
+    case 27: // Restore
         finish(cpu, 1, 0);
-        break; // IsLost
+        break;
+    case 28: // SetClipper
+        finish(cpu, 2, 0);
+        break;
+    case 29: { // SetColorKey
+        uint32_t ck = arg(cpu, 2);
+        if (ck) {
+            surface->has_colorkey = true;
+            surface->colorkey_lo = mem_rd32(cpu->mem, ck);
+            surface->colorkey_hi = mem_rd32(cpu->mem, ck + 4);
+        } else {
+            surface->has_colorkey = false;
+        }
+        finish(cpu, 3, 0);
+        break;
+    }
     case 25: { // Lock
         uint32_t out = arg(cpu, 2);
         describe(cpu->mem, out, surface);

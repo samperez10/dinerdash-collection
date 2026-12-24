@@ -1,5 +1,4 @@
 #include "startup.h"
-#include "dd2_images.h"
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -160,7 +159,8 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
     } else if (!strcmp(name, "UnregisterClassA")) {
         finish(cpu, 2, 1);
     } else if (!strcmp(name, "CreateWindowExA")) {
-        if (!process->window_proc || arg(cpu, 10) != DD2_EXE_IMAGE_BASE)
+        uint32_t exe_base = process->cfg.custom_cfg ? process->cfg.exe_image_base : 0x00400000u;
+        if (!process->window_proc || arg(cpu, 10) != exe_base)
             recomp_unimplemented(cpu, slot, "invalid window registration");
         process->window_style = arg(cpu, 3);
         process->width = arg(cpu, 6);
@@ -346,6 +346,8 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 0, 1);
     } else if (!strcmp(name, "SetClipboardData")) {
         finish(cpu, 2, 0);
+    } else if (!strcmp(name, "IsWindow")) {
+        finish(cpu, 1, first == WINDOW && process->window_created);
     } else if (!strcmp(name, "SetParent")) {
         finish(cpu, 2, 0);
     } else {

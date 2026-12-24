@@ -243,7 +243,7 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
                         or (val & 0xF) == 0
                         or tdata[toff : toff + 3] == b"\x55\x8b\xec"
                         or tdata[toff : toff + 2] == b"\xff\x25"
-                        or b0 in (0x55, 0x56, 0x57, 0x53, 0x51, 0x68, 0x6A, 0x83, 0x81, 0x8B, 0xA1, 0xB8, 0xB9, 0xBA, 0xC3, 0xC7, 0x33, 0x31, 0xD9, 0xE8, 0xE9)
+                        or b0 in (0x55, 0x56, 0x57, 0x53, 0x51, 0x68, 0x6A, 0x83, 0x81, 0x8B, 0xA1, 0xB0, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC7, 0x32, 0x33, 0x31, 0xD9, 0xE8, 0xE9)
                     )
                     if is_likely_entry:
                         func_entries.add(val)
@@ -263,6 +263,16 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
             tgt = struct.unpack_from("<I", tdata, i + 2)[0]
             if tgt in iat_map:
                 func_entries.add(text_lo + i)
+
+    # MSVC static-destructor thunks registered via `push <thunk_va>; call _atexit`:
+    # `mov ecx, <global>; jmp <dtor>` (`B9 imm32 E9 rel32`)
+    for i in range(len(tdata) - 5):
+        if tdata[i] == 0x68:
+            tgt = struct.unpack_from("<I", tdata, i + 1)[0]
+            if text_lo <= tgt < text_hi - 10:
+                toff = tgt - text_lo
+                if tdata[toff] == 0xB9 and tdata[toff + 5] == 0xE9:
+                    func_entries.add(tgt)
 
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     md.detail = True
@@ -779,6 +789,11 @@ class Lifter:
         if m == "push":
             if ops[0].type == cx86.X86_OP_IMM:
                 return f"push32(ctx, 0x{ops[0].imm & 0xFFFFFFFF:08x}u);"
+            if ops[0].type == cx86.X86_OP_REG and ops[0].reg in (
+                cx86.X86_REG_CS, cx86.X86_REG_DS, cx86.X86_REG_ES,
+                cx86.X86_REG_SS, cx86.X86_REG_FS, cx86.X86_REG_GS,
+            ):
+                return "push32(ctx, 0u);"
             if ops[0].size == 2:
                 return f"push16(ctx, {self.read_op(ops[0], 2)});"
             return f"push32(ctx, {self.read_op(ops[0], 4)});"
@@ -1316,7 +1331,7 @@ class Lifter:
         return "\n".join(lines), len(vas)
 
 
-def lift_module(pe, module, out_dir, seeds, slots, num_tus):
+def lift_module(pe, module, out_dir, seeds, slots, num_tus, prefix="dd2"):
     disc = discover_image(pe, seeds)
     missing = (seeds | {disc["oep"]}) - disc["func_entries"]
     if missing:
@@ -1407,7 +1422,7 @@ def lift_module(pe, module, out_dir, seeds, slots, num_tus):
         '#include "recomp_decls.h"',
         '#include "recomp_imports.h"',
         "",
-        f"void dd2_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
+        f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
         "    switch (va) {",
     ]
     for va in sorted_entries:

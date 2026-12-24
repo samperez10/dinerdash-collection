@@ -3,8 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 dd1_game=${1:-../dinerdash-recomp/game}
 dd2_game=${2:-games/dd2/build/gamefiles}
+dd3_game=${3:-games/dd3/build/gamefiles}
 
-mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll
+mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll inputs/assets/dd3/exe
 
 # --- Diner Dash 1 ---
 python3 games/dd1/tools/lingo_lift.py "$dd1_game" -o games/dd1/generated --tus 16
@@ -18,5 +19,11 @@ cp games/dd2/generated/dll/image.bin inputs/assets/dd2/dll/image.bin
 rm -rf inputs/assets/dd2/assets
 cp -r "$dd2_game/assets" inputs/assets/dd2/assets
 
+# --- Diner Dash 3: Flo on the Go ---
+python3 games/dd3/tools/lift.py "$dd3_game" -o games/dd3/generated
+cp games/dd3/generated/exe/image.bin inputs/assets/dd3/exe/image.bin
+rm -rf inputs/assets/dd3/assets
+cp -r "$dd3_game/assets" inputs/assets/dd3/assets
+
 # --- Authentic per-game launcher icons (built into ignored inputs/res) ---
-python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" inputs/res
+python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" inputs/res

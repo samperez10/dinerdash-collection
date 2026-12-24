@@ -645,7 +645,20 @@ void dd2_audio_mix(DD2Process* process, int16_t* out_stereo, uint32_t frame_coun
 void dd2_audio_tick(DD2Process* process) {
     if (!process->audio_enabled || !process->audio_state || process->in_audio_tick)
         return;
-    if (process->worker_count < 2 || process->workers[1].entry != 0x10048dd0u)
+    uint32_t worker_entry = process->cfg.custom_cfg ? process->cfg.audio_worker_entry : 0x10048dd0u;
+    uint32_t get_app_va = process->cfg.custom_cfg ? process->cfg.audio_get_app_va : 0x1003b6f0u;
+    uint32_t get_snd_va = process->cfg.custom_cfg ? process->cfg.audio_get_snd_va : 0x1003b660u;
+    uint32_t update_va = process->cfg.custom_cfg ? process->cfg.audio_update_va : 0x10048d40u;
+    if (!worker_entry || !get_app_va || !get_snd_va || !update_va)
+        return;
+    int worker_idx = -1;
+    for (uint32_t i = 0; i < process->worker_count; i++) {
+        if (process->workers[i].entry == worker_entry) {
+            worker_idx = (int)i;
+            break;
+        }
+    }
+    if (worker_idx < 0)
         return;
     uint32_t now = (uint32_t)((uint64_t)dd2_now_ms() + process->time_offset_ms);
     if (process->last_audio_tick_ms && (uint32_t)(now - process->last_audio_tick_ms) < 40u)
@@ -653,7 +666,7 @@ void dd2_audio_tick(DD2Process* process) {
 
     CpuContext* cpu = &process->cpu;
     uint8_t* mem = cpu->mem;
-    uint32_t impl = process->workers[1].argument;
+    uint32_t impl = process->workers[worker_idx].argument;
     if (!impl)
         return;
     uint32_t stop_ptr = mem_rd32(mem, impl + 0x60u);
@@ -668,18 +681,18 @@ void dd2_audio_tick(DD2Process* process) {
     CpuContext saved = *cpu;
     cpu->esp -= 64u;
     push32(cpu, 0);
-    recomp_dispatch(cpu, 0x1003b6f0u); // TApp::GetInstance()
+    recomp_dispatch(cpu, get_app_va); // TApp::GetInstance()
     uint32_t app = cpu->eax;
     if (app) {
         cpu->ecx = app;
         push32(cpu, 0);
-        recomp_dispatch(cpu, 0x1003b660u); // TApp::GetSoundManager()
+        recomp_dispatch(cpu, get_snd_va); // TApp::GetSoundManager()
         uint32_t mgr = cpu->eax;
         if (mgr && mem_rd8(mem, mgr + 0x20u)) {
             push32(cpu, 1u);
             cpu->ecx = mgr;
             push32(cpu, 0);
-            recomp_dispatch(cpu, 0x10048d40u); // TSoundManager::UpdateStreams(true)
+            recomp_dispatch(cpu, update_va); // TSoundManager::UpdateStreams(true)
         }
     }
     *cpu = saved;

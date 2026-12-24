@@ -25,11 +25,11 @@ DRIVER = r"""
 int main(void) {
     CpuContext cpu = {.mxcsr = 0x1f80};
     CpuContext* ctx = &cpu;
-    cpu.mem = calloc(0x10200000, 1);
+    cpu.mem = calloc(/* MEM_SIZE */, 1);
     if (!cpu.mem) return 1;
     FILE* image = fopen("image.bin", "rb");
     if (!image) return 2;
-    size_t size = fread(cpu.mem + 0x10000000, 1, 0x200000, image);
+    size_t size = fread(cpu.mem + /* IMAGE_BASE */, 1, /* IMAGE_SIZE */, image);
     if (!size || ferror(image)) return 3;
     fclose(image);
     uint32_t address;
@@ -67,7 +67,7 @@ def sites(directory):
     return cases
 
 
-def run_reference(vm, address, state):
+def run_reference(vm, address, state, end_va):
     values = STATE.unpack(state)
     for reg, value in zip(GPRS, values[:8]):
         vm.reg_write(reg, value)
@@ -77,7 +77,7 @@ def run_reference(vm, address, state):
         bits = values[9][16 * index:16 * (index + 1)]
         vm.reg_write(x86.UC_X86_REG_XMM0 + index, int.from_bytes(bits, "little"))
     vm.mem_write(SCRATCH, values[10])
-    vm.emu_start(address, BASE + 0x200000, count=1)
+    vm.emu_start(address, end_va, count=1)
     regs = [vm.reg_read(reg) for reg in GPRS]
     vector = b"".join(vm.reg_read(x86.UC_X86_REG_XMM0 + i).to_bytes(16, "little") for i in range(8))
     return STATE.pack(*regs, vm.reg_read(x86.UC_X86_REG_EFLAGS), vector, bytes(vm.mem_read(SCRATCH, 64)))
@@ -87,12 +87,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("generated", type=Path)
     args = parser.parse_args()
-    directory = args.generated.resolve() / "dll"
+    root_dir = args.generated.resolve()
+    directory = root_dir / "dll" if (root_dir / "dll" / "recomp_manifest.json").is_file() else root_dir / "exe"
+    manifest = json.loads((directory / "recomp_manifest.json").read_text())
+    image_base = int(manifest["image_base"])
+    image_size = int(manifest["image_size"])
+    map_size = (image_size + 0xFFFF) & ~0xFFFF
+    mem_size = image_base + map_size
     cases = sites(directory)
     vm = Uc(UC_ARCH_X86, UC_MODE_32)
     vm.reg_write(x86.UC_X86_REG_CR4, 0x600)
-    vm.mem_map(BASE, 0x200000)
-    vm.mem_write(BASE, (directory / "image.bin").read_bytes())
+    vm.mem_map(image_base, map_size)
+    vm.mem_write(image_base, (directory / "image.bin").read_bytes())
     vm.mem_map(SCRATCH, 0x1000)
     inputs = bytearray()
     expected = []
@@ -104,12 +110,18 @@ def main():
             state = STATE.pack(0, 45, 127, 8, SCRATCH, 4, 0, SCRATCH + 32, 0x8d7,
                                vectors, struct.pack("<8d", *range(1, 9)))
             inputs.extend(struct.pack("<I", address) + state)
-            expected.append((address, seed, run_reference(vm, address, state)))
+            expected.append((address, seed, run_reference(vm, address, state, image_base + map_size)))
     with tempfile.TemporaryDirectory() as tmp:
         code = Path(tmp) / "driver.c"
         binary = Path(tmp) / "driver"
         statements = [f"case 0x{address:x}: {{ {body} }} break;" for address, (body, _) in cases.items()]
-        code.write_text(DRIVER.replace("/* CASES */", "\n".join(statements)))
+        src = (
+            DRIVER.replace("/* MEM_SIZE */", f"0x{mem_size:x}u")
+            .replace("/* IMAGE_BASE */", f"0x{image_base:x}u")
+            .replace("/* IMAGE_SIZE */", f"0x{image_size:x}u")
+            .replace("/* CASES */", "\n".join(statements))
+        )
+        code.write_text(src)
         subprocess.run(["cc", "-std=c11", "-O1", "-I", ROOT / "runtime", code, "-lm", "-o", binary], check=True)
         output = subprocess.check_output([binary], cwd=directory, input=bytes(inputs))
     errors = []

@@ -39,7 +39,7 @@ static bool extract_asset_rel(const char* name, char* rel_out, size_t cap) {
     if (!normalize_rel(name, relative, sizeof(relative)))
         return false;
     const char* local = relative;
-    if (!strncasecmp(local, "c:/dd2/", 7))
+    if (!strncasecmp(local, "c:/dd2/", 7) || !strncasecmp(local, "c:/dd3/", 7))
         local += 7;
     if (!strncasecmp(local, "./", 2))
         local += 2;
@@ -72,19 +72,19 @@ static bool resolve_save_path(DD2Process* process, const char* name, char* out, 
     if (!process->save_dir || !normalize_rel(name, relative, sizeof(relative)))
         return false;
     const char* local = relative;
-    if (!strncasecmp(local, "c:/dd2save", 10)) {
+    if (!strncasecmp(local, "c:/dd2save", 10) || !strncasecmp(local, "c:/dd3save", 10)) {
         local += 10;
         if (*local == '/')
             local++;
         else if (*local != '\0')
             return false;
-    } else if (!strncasecmp(local, "c:/dd2/", 7)) {
+    } else if (!strncasecmp(local, "c:/dd2/", 7) || !strncasecmp(local, "c:/dd3/", 7)) {
         local += 7;
         while (*local == '/')
             local++;
         if (!strncasecmp(local, "assets/", 7) || !strcasecmp(local, "assets") ||
             !strcasecmp(local, "logfile.txt") || !strcasecmp(local, "dinerdash2.exe") ||
-            !strcasecmp(local, "pflib.dll"))
+            !strcasecmp(local, "Diner Dash - Flo On The Go.exe") || !strcasecmp(local, "pflib.dll"))
             return false;
     } else {
         return false;
@@ -185,7 +185,8 @@ static uint32_t open_file(DD2Process* process, const char* name, uint32_t access
     DD2FileKind kind = DD2_FILE_NONE;
 
     bool logging = !strcasecmp(name, "C:\\DD2/logfile.txt") || !strcasecmp(name, "C:\\playground.log") ||
-                   !strcasecmp(name, "C:\\DD2\\logfile.txt");
+                   !strcasecmp(name, "C:\\DD2\\logfile.txt") || !strcasecmp(name, "C:\\DD3/logfile.txt") ||
+                   !strcasecmp(name, "C:\\DD3\\logfile.txt");
     if (logging && (mode == 2 || mode == 4)) {
         handle = fopen("/dev/null", "wb");
         kind = DD2_FILE_LOG;
@@ -300,7 +301,9 @@ bool dd2_file_call(DD2Process* process, const char* name) {
         char path[PATH_MAX], rel[PATH_MAX];
         struct stat st;
         if (!strcasecmp(requested, "C:\\DD2") || !strcasecmp(requested, "C:\\DD2\\") ||
-            !strcasecmp(requested, "C:\\DD2\\assets") || !strcasecmp(requested, "assets")) {
+            !strcasecmp(requested, "C:\\DD2\\assets") || !strcasecmp(requested, "C:\\DD3") ||
+            !strcasecmp(requested, "C:\\DD3\\") || !strcasecmp(requested, "C:\\DD3\\assets") ||
+            !strcasecmp(requested, "assets")) {
             finish(cpu, 1, 16);
         } else if (resolve_save_path(process, requested, path, sizeof(path)) && !stat(path, &st)) {
             finish(cpu, 1, S_ISDIR(st.st_mode) ? 16 : 128);

@@ -12,7 +12,7 @@ No proprietary game binaries, scripts, audio, or artwork are stored in this repo
 | :-: | --- | :-: | --- | --- | --- |
 | 1 | **Diner Dash** | 2004 | Macromedia Director (Lingo) | **Playable** | Full 50-level Career & Endless, audio, saves, quick-menu cheats |
 | 2 | **Diner Dash 2: Restaurant Rescue** | 2006 | PlayFirst Playground (`dinerdash2.exe` + `pflib.dll`) | **Playable** | Static x86→C recompilation, DirectDraw/D3D7 blitter, DirectSound 7 Ogg mixer, `prefs.dat` saves, touch drag-lift & IME |
-| 3 | **Diner Dash: Flo on the Go** | 2006 | PlayFirst Playground (single EXE) | **Planned (Next)** | Unpacked 1.28 MB PE audited — 193/194 OS imports already shared with DD2 |
+| 3 | **Diner Dash: Flo on the Go** | 2006 | PlayFirst Playground (single EXE) | **Playable** | Static x86→C recompilation (5,108 functions, 1,146 SIMD checks), shared PlayFirst DDraw/D3D7/DSound7 runtime, Flo's Closet, saves, touch drag-lift & auto-IME |
 | 4 | **Diner Dash: Hometown Hero** | 2007 | PlayFirst Playground (single EXE) | **Planned** | Unpacked 4.87 MB PE audited (`210 MB` assets) |
 | 5 | **Diner Dash 5: BOOM!** | 2010 | PlayFirst Playground | **Investigating** | Retail copy requires unpacked binary prior to lifting |
 | 6 | **Diner Dash: Flo Through Time** | 2011 | PlayFirst Playground (single EXE) | **Planned** | Unpacked 2.74 MB PE audited (`26.5 MB` assets) |
@@ -23,7 +23,7 @@ No proprietary game binaries, scripts, audio, or artwork are stored in this repo
 
 - **Diner Booth Launcher:** Custom Jetpack Compose Material 3 theme (Warm Porcelain light & Warm Espresso dark modes, Cherry Red accent, WCAG AA+ contrast, system reduced-motion support) with a floating pill navigation dock (`Play`, `Library`, `Settings`).
 - **Authentic Game Identity:** Official chrome diner-bell adaptive icon for the collection plus authentic retail-extracted Flo icons built at prepare time for playable titles (`tools/build_game_icons.py`).
-- **Capability-Driven Quick Menu:** Shared auto-hiding right-edge `FloatingMenuOverlay` across titles — Display mode (`Fill` / `4:3`), `Hide mouse cursor`, `Drag lift offset`, soft-keyboard toggle (for profile naming), and per-title cheat capabilities where supported.
+- **Capability-Driven Quick Menu:** Shared auto-hiding right-edge `FloatingMenuOverlay` across titles — Display mode (`Fill` / `4:3`), `Hide mouse cursor`, `Drag lift offset`, and per-title cheat capabilities where supported. Automatic soft-keyboard (IME) handling on name entry fields across DD1, DD2, and DD3.
 - **Saves & Backup:** Per-game save tracking (`lunchprefs.pref`, `prefs.dat`) with Storage Access Framework Export, Import/Restore, and confirmed Reset right from Settings or each game's options sheet.
 
 ---
@@ -31,13 +31,14 @@ No proprietary game binaries, scripts, audio, or artwork are stored in this repo
 ## Repository Layout
 
 ```text
-├── CMakeLists.txt                   # Unified Android NDK CMake (libdinerdash.so + libdinerdash2.so)
-├── prepare.sh                       # Lifts DD1 + DD2, stages assets & builds authentic port icons into ignored inputs/
-├── tools/build_game_icons.py        # Composites authentic 512x512 DD1/DD2 port tiles at build time
-├── app/                             # Android collection app (Launcher, DD2Activity, Diner Booth theme, icons)
+├── CMakeLists.txt                   # Unified Android NDK CMake (libdinerdash.so + libdinerdash2.so + libdinerdash3.so)
+├── prepare.sh                       # Lifts DD1 + DD2 + DD3, stages assets & builds authentic port icons into ignored inputs/
+├── tools/build_game_icons.py        # Composites authentic 512x512 DD1/DD2/DD3 port tiles at build time
+├── app/                             # Android collection app (Launcher, DD2Activity, DD3Activity, Diner Booth theme, icons)
 └── games/
     ├── dd1/                         # Diner Dash (2004) Lingo lifter, Director runtime, host tests & cheats
-    └── dd2/                         # Diner Dash 2 (2006) x86->C lifter, Win32/DDraw7/DSound7 runtime, JNI & CTest suite
+    ├── dd2/                         # Diner Dash 2 (2006) x86->C lifter, shared PlayFirst Win32/DDraw7/DSound7 runtime, JNI & CTest suite
+    └── dd3/                         # Diner Dash 3: Flo on the Go (2006) x86->C lifter, dispatch, JNI & CTest suite
 ```
 
 ---
@@ -48,7 +49,7 @@ Requires Python 3.11+ (`pillow`, `pefile`, `capstone`), CMake 3.22+, Ninja, JDK 
 
 ```sh
 # 1. Lift binaries, stage assets, and generate authentic per-game icons into ignored inputs/
-bash prepare.sh /path/to/dd1/game /path/to/dd2/gamefiles
+bash prepare.sh /path/to/dd1/game /path/to/dd2/gamefiles /path/to/dd3/gamefiles
 
 # 2. Assemble the Android ARM64 APK
 gradle :app:assembleDebug

@@ -25,7 +25,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
-      - name: Prepare DD1 and DD2 assets and verify lifters
+      - name: Prepare DD1, DD2 and DD3 assets and verify lifters
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -37,8 +37,12 @@ jobs:
           echo '70d05a498fb40773d69a6b6223e37bba552c1323264b8cdbffaa414cdeeababe  dd2-assets.tar' | sha256sum -c -
           mkdir -p games/dd2/build/gamefiles
           tar -xf dd2-assets.tar -C games/dd2/build/gamefiles
+          gh release download assets-dd3 -p dd3-assets.tar
+          echo '30b169e9cf369f6fb4a42139fa6407a5a08b57892cf4baf733835364c516ec3e  dd3-assets.tar' | sha256sum -c -
+          mkdir -p games/dd3/build/gamefiles
+          tar -xf dd3-assets.tar -C games/dd3/build/gamefiles
           python3 games/dd1/tools/test_lingo_lifter.py
-          bash prepare.sh games/dd1/game games/dd2/build/gamefiles
+          bash prepare.sh games/dd1/game games/dd2/build/gamefiles games/dd3/build/gamefiles
           python3 games/dd2/tools/check_bindings.py games/dd2/build/gamefiles --dispatch games/dd2/generated/dll/recomp_dispatch.c
       - name: Install Android toolchain and ccache
         run: |
@@ -75,6 +79,9 @@ jobs:
           unzip -t "$apk" assets/dd2/exe/image.bin
           unzip -t "$apk" assets/dd2/dll/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash2.so
+          unzip -t "$apk" assets/dd3/assets/strings.xml
+          unzip -t "$apk" assets/dd3/exe/image.bin
+          unzip -t "$apk" lib/arm64-v8a/libdinerdash3.so
       - name: Verify DD1 runtime and Level 1
         run: |
           sudo apt-get update -qq

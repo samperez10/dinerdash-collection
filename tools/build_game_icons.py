@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build authentic 512x512 game identity icons from retail DD1 & DD2 assets into inputs/res."""
+"""Build authentic 512x512 game identity icons from retail DD1, DD2 & DD3 assets into inputs/res."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from collections import deque
 from pathlib import Path
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "games" / "dd1" / "tools"))
@@ -124,14 +124,129 @@ def extract_dd2_numeral(logo_path: Path) -> Image.Image:
     return num2
 
 
+def _cubic_bezier(p0: tuple[float, float], p1: tuple[float, float],
+                  p2: tuple[float, float], p3: tuple[float, float],
+                  steps: int = 24) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        x = (mt**3) * p0[0] + 3 * (mt**2) * t * p1[0] + 3 * mt * (t**2) * p2[0] + (t**3) * p3[0]
+        y = (mt**3) * p0[1] + 3 * (mt**2) * t * p1[1] + 3 * mt * (t**2) * p2[1] + (t**3) * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def render_dd3_numeral() -> Image.Image:
+    """Render a deterministic, 4x-supersampled comic '3' matching DD2's authentic orange '2'."""
+    S = 4
+    w, h = 240 * S, 260 * S
+
+    def sc(x: float, y: float) -> tuple[float, float]:
+        return (x * S, y * S)
+
+    # Outer contour of a bold, chunky PlayFirst-style '3' in 240x260 design space
+    poly: list[tuple[float, float]] = []
+    poly.append(sc(46, 72))
+    # Top arch sweeping clockwise to upper-right bulge
+    poly += _cubic_bezier(sc(46, 72), sc(56, 26), sc(184, 20), sc(194, 78))
+    # Upper-right curve into center waist notch
+    poly += _cubic_bezier(sc(194, 78), sc(198, 108), sc(174, 124), sc(146, 128))
+    # Lower-right bigger belly sweeping down to bottom
+    poly += _cubic_bezier(sc(146, 128), sc(188, 134), sc(208, 162), sc(196, 198))
+    # Bottom sweep left to lower-left terminal
+    poly += _cubic_bezier(sc(196, 198), sc(180, 238), sc(68, 240), sc(40, 192))
+    # Lower-left flat comic bevel inward
+    poly.append(sc(86, 174))
+    # Inner bottom-bowl curve back right
+    poly += _cubic_bezier(sc(86, 174), sc(98, 196), sc(146, 196), sc(148, 172))
+    # Inner bottom-bowl up to inner waist bar
+    poly += _cubic_bezier(sc(148, 172), sc(149, 150), sc(126, 144), sc(96, 145))
+    poly.append(sc(96, 112))
+    # Inner top-bowl curve right and up
+    poly += _cubic_bezier(sc(96, 112), sc(126, 113), sc(145, 104), sc(144, 86))
+    # Inner top-bowl back to upper-left bevel
+    poly += _cubic_bezier(sc(144, 86), sc(143, 66), sc(100, 65), sc(90, 86))
+    poly.append(sc(46, 72))
+
+    # Build crisp fill mask + dilated outline mask + subtle 3D comic extrude
+    fill_mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(fill_mask).polygon(poly, fill=255)
+
+    outline_r = 9 * S
+    outline_mask = fill_mask.filter(ImageFilter.MaxFilter(outline_r * 2 + 1))
+
+    # 3D black-chocolate drop extrude shifted slightly down-right
+    extrude_mask = Image.new("L", (w, h), 0)
+    extrude_mask.paste(outline_mask, (5 * S, 7 * S))
+
+    # Vertical sunset-cream -> bright amber -> deep tangerine gradient matching DD2's '2'
+    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gpx = grad.load()
+    y_top, y_bot = 36 * S, 224 * S
+    for y in range(h):
+        t = max(0.0, min(1.0, (y - y_top) / float(y_bot - y_top)))
+        if t < 0.45:
+            u = t / 0.45
+            r = int(255 + (255 - 255) * u)
+            g = int(244 + (196 - 244) * u)
+            b = int(176 + (82 - 176) * u)
+        else:
+            u = (t - 0.45) / 0.55
+            r = int(255 + (236 - 255) * u)
+            g = int(196 + (122 - 196) * u)
+            b = int(82 + (24 - 82) * u)
+        row_col = (r, g, b, 255)
+        for x in range(w):
+            gpx[x, y] = row_col
+
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ext_col = Image.new("RGBA", (w, h), (28, 16, 10, 255))
+    ink_col = Image.new("RGBA", (w, h), (22, 14, 10, 255))
+    canvas.paste(ext_col, (0, 0), extrude_mask)
+    canvas.paste(ink_col, (0, 0), outline_mask)
+    canvas.paste(grad, (0, 0), fill_mask)
+
+    # Slight playful counter-clockwise tilt matching DD2's jaunty numeral
+    canvas = canvas.rotate(4.0, resample=Image.Resampling.BICUBIC, expand=True)
+    down = canvas.resize((canvas.width // S, canvas.height // S), Image.Resampling.LANCZOS)
+    bbox = down.getbbox()
+    return down.crop(bbox) if bbox else down
+
+
+def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
+                shadow_rgb: tuple[int, int, int]) -> Image.Image:
+    bw = int(round(badge.width * (target_h / badge.height)))
+    bs = badge.resize((bw, target_h), Image.Resampling.LANCZOS)
+    nx = tile.width - bw - 22
+    ny = tile.height - target_h - 18
+    alpha = bs.getchannel("A")
+    sh = Image.new("RGBA", bs.size, (*shadow_rgb, 0))
+    sh.putalpha(alpha.point(lambda a: int(a * 0.55)))
+    sc = Image.new("RGBA", tile.size, (0, 0, 0, 0))
+    sc.paste(sh, (nx + 5, ny + 7), sh)
+    sc = sc.filter(ImageFilter.GaussianBlur(radius=6))
+    out = Image.alpha_composite(tile, sc)
+    out.paste(bs, (nx, ny), bs)
+    return out
+
+
 def main() -> int:
-    if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> <res_out_dir>", file=sys.stderr)
+    if len(sys.argv) not in (4, 5):
+        print(
+            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] <res_out_dir>",
+            file=sys.stderr,
+        )
         return 2
 
     dd1_game = sys.argv[1]
     dd2_assets = Path(sys.argv[2])
-    nodpi = Path(sys.argv[3]) / "drawable-nodpi"
+    if len(sys.argv) == 5:
+        dd3_assets = Path(sys.argv[3])
+        nodpi = Path(sys.argv[4]) / "drawable-nodpi"
+    else:
+        dd3_assets = None
+        nodpi = Path(sys.argv[3]) / "drawable-nodpi"
     nodpi.mkdir(parents=True, exist_ok=True)
 
     # DD1: authentic 2004 GameLab flo_win on coral-red diner diamond backdrop
@@ -148,24 +263,21 @@ def main() -> int:
     bg2 = render_diamond_backdrop(512, (255, 196, 86), (44, 120, 198), (18, 48, 108))
     tile2 = compose_flo_tile(flo2, bg2, crop_y_frac=0.68, target_w_frac=0.82,
                              offset_x=-14, top_y=28, shadow_rgb=(12, 22, 54))
-
     num2 = extract_dd2_numeral(dd2_assets / "backgrounds" / "mainmenu_logo.png")
-    n_h = 185
-    n_w = int(round(num2.width * (n_h / num2.height)))
-    num2_s = num2.resize((n_w, n_h), Image.Resampling.LANCZOS)
-    nx = 512 - n_w - 20
-    ny = 512 - n_h - 16
-    n_alpha = num2_s.getchannel("A")
-    n_sh = Image.new("RGBA", num2_s.size, (10, 18, 42, 0))
-    n_sh.putalpha(n_alpha.point(lambda a: int(a * 0.55)))
-    n_sc = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-    n_sc.paste(n_sh, (nx + 5, ny + 7), n_sh)
-    n_sc = n_sc.filter(ImageFilter.GaussianBlur(radius=6))
-    tile2 = Image.alpha_composite(tile2, n_sc)
-    tile2.paste(num2_s, (nx, ny), num2_s)
+    tile2 = paste_badge(tile2, num2, target_h=185, shadow_rgb=(10, 18, 42))
     tile2.convert("RGB").save(nodpi / "ic_game_dd2.png", "PNG", optimize=True)
 
-    print(f"Generated authentic DD1 & DD2 port icons in {nodpi}")
+    # DD3: authentic 2006 Flo on the Go vacation Flo (comics/flo.png) on Caribbean teal & sunset gold
+    if dd3_assets is not None:
+        flo3 = Image.open(dd3_assets / "comics" / "flo.png").convert("RGBA")
+        bg3 = render_diamond_backdrop(512, (255, 222, 118), (20, 158, 174), (10, 68, 92))
+        tile3 = compose_flo_tile(flo3, bg3, crop_y_frac=1.0, target_w_frac=0.92,
+                                 offset_x=-6, top_y=36, shadow_rgb=(8, 34, 48))
+        num3 = render_dd3_numeral()
+        tile3 = paste_badge(tile3, num3, target_h=182, shadow_rgb=(8, 28, 40))
+        tile3.convert("RGB").save(nodpi / "ic_game_dd3.png", "PNG", optimize=True)
+
+    print(f"Generated authentic port icons in {nodpi}")
     return 0
 
 

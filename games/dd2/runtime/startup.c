@@ -1,5 +1,4 @@
 #include "startup.h"
-#include "dd2_images.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +6,31 @@
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
+
+static inline uint32_t cfg_exe_base(const DD2Process* p) {
+    return p->cfg.custom_cfg ? p->cfg.exe_image_base : 0x00400000u;
+}
+static inline uint32_t cfg_dll_base(const DD2Process* p) {
+    return p->cfg.custom_cfg ? p->cfg.dll_image_base : 0x10000000u;
+}
+static inline const char* cfg_exe_name(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.exe_name) ? p->cfg.exe_name : "dinerdash2.exe";
+}
+static inline const char* cfg_exe_path(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.exe_path) ? p->cfg.exe_path : "C:\\DD2\\dinerdash2.exe";
+}
+static inline const char* cfg_virtual_dir(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.virtual_dir) ? p->cfg.virtual_dir : "C:\\DD2";
+}
+static inline const char* cfg_virtual_save_dir(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.virtual_save_dir) ? p->cfg.virtual_save_dir : "C:\\DD2Save";
+}
+static inline uint32_t cfg_version_ms(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.version_ms) ? p->cfg.version_ms : 0x00010000u;
+}
+static inline uint32_t cfg_version_ls(const DD2Process* p) {
+    return (p->cfg.custom_cfg && p->cfg.version_ls) ? p->cfg.version_ls : 0x000000e4u;
+}
 
 uint32_t dd2_now_ms(void) {
     struct timespec now;
@@ -107,7 +131,7 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         return;
     if (!strcmp(name, "GetSystemDirectoryA") || !strcmp(name, "GetWindowsDirectoryA") ||
         !strcmp(name, "GetCurrentDirectoryA")) {
-        const char* path = "C:\\DD2";
+        const char* path = cfg_virtual_dir(process);
         uint32_t dst = arg(cpu, 1), capacity = first;
         if (strcmp(name, "GetCurrentDirectoryA")) {
             path = name[3] == 'S' ? "C:\\Windows\\System32" : "C:\\Windows";
@@ -126,7 +150,11 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 3, size + (capacity <= size));
     } else if (!strcmp(name, "SetCurrentDirectoryA")) {
         const char* path = (const char*)mem + first;
-        bool valid = !strcasecmp(path, "C:\\DD2") || !strcasecmp(path, "C:\\DD2\\") || !strcmp(path, ".");
+        const char* vdir = cfg_virtual_dir(process);
+        size_t vlen = strlen(vdir);
+        bool valid = !strcasecmp(path, vdir) ||
+                     (!strncasecmp(path, vdir, vlen) && (path[vlen] == '\\' || path[vlen] == '/') && path[vlen + 1] == '\0') ||
+                     !strcmp(path, ".");
         if (!valid)
             cpu->last_error = 3;
         finish(cpu, 1, valid);
@@ -482,7 +510,8 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "SetHandleCount")) {
         finish(cpu, 1, first);
     } else if (!strcmp(name, "GetModuleFileNameA")) {
-        const char* path = first == DD2_DLL_IMAGE_BASE ? "C:\\DD2\\pflib.dll" : "C:\\DD2\\dinerdash2.exe";
+        uint32_t dll_base = cfg_dll_base(process);
+        const char* path = (dll_base && first == dll_base) ? "C:\\DD2\\pflib.dll" : cfg_exe_path(process);
         uint32_t size = arg(cpu, 2);
         uint32_t count = strlen(path) < size ? (uint32_t)strlen(path) : size;
         memcpy(mem + arg(cpu, 1), path, count + (count < size));
@@ -490,10 +519,10 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "GetModuleHandleA")) {
         const char* module = (const char*)mem + first;
         uint32_t handle = 0;
-        if (!first || !strcasecmp(module, "dinerdash2.exe"))
-            handle = DD2_EXE_IMAGE_BASE;
-        else if (!strcasecmp(module, "pflib.dll"))
-            handle = DD2_DLL_IMAGE_BASE;
+        if (!first || !strcasecmp(module, cfg_exe_name(process)))
+            handle = cfg_exe_base(process);
+        else if (cfg_dll_base(process) && !strcasecmp(module, "pflib.dll"))
+            handle = cfg_dll_base(process);
         else if (!strcasecmp(module, "kernel32.dll"))
             handle = 0x70000000;
         finish(cpu, 1, handle);
@@ -537,7 +566,7 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
         memcpy(cpu->mem + arg(cpu, 0), guid, sizeof(guid));
         finish(cpu, 1, 0);
     } else if (!strcasecmp(dll, "shell32.dll") && !strcmp(name, "SHGetSpecialFolderPathA")) {
-        const char* path = "C:\\DD2Save";
+        const char* path = cfg_virtual_save_dir(process);
         uint32_t dst = arg(cpu, 1);
         if (process->save_dir && dst) {
             memcpy(cpu->mem + dst, path, strlen(path) + 1);
@@ -612,13 +641,15 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
         } else if (!strcmp(name, "GetFileVersionInfoA")) {
             uint32_t len = arg(cpu, 2), dst = arg(cpu, 3);
             if (len >= 52 && dst) {
+                uint32_t vms = cfg_version_ms(process);
+                uint32_t vls = cfg_version_ls(process);
                 memset(cpu->mem + dst, 0, 52);
                 mem_wr32(cpu->mem, dst + 0, 0xfeef04bdu);
                 mem_wr32(cpu->mem, dst + 4, 0x00010000u);
-                mem_wr32(cpu->mem, dst + 8, 0x00010000u);  // 1.0
-                mem_wr32(cpu->mem, dst + 12, 0x000000e4u); // 0.228 -> 1.0.0.228
-                mem_wr32(cpu->mem, dst + 16, 0x00010000u);
-                mem_wr32(cpu->mem, dst + 20, 0x000000e4u);
+                mem_wr32(cpu->mem, dst + 8, vms);
+                mem_wr32(cpu->mem, dst + 12, vls);
+                mem_wr32(cpu->mem, dst + 16, vms);
+                mem_wr32(cpu->mem, dst + 20, vls);
                 finish(cpu, 4, 1);
             } else {
                 finish(cpu, 4, 0);

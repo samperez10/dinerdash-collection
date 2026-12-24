@@ -22,9 +22,11 @@ class LauncherActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("collection", MODE_PRIVATE) }
     private val dd1Prefs by lazy { getSharedPreferences("dinerdash_android_prefs", MODE_PRIVATE) }
     private val dd2Prefs by lazy { getSharedPreferences(DD2Activity.PREFS_NAME, MODE_PRIVATE) }
+    private val dd3Prefs by lazy { getSharedPreferences(DD3Activity.PREFS_NAME, MODE_PRIVATE) }
 
     private val dd1Save by lazy { File(filesDir, "dinerdash_save/lunchprefs.pref") }
     private val dd2Save by lazy { File(filesDir, "dd2_save/prefs.dat") }
+    private val dd3Save by lazy { File(filesDir, "dd3_save/prefs.dat") }
 
     private var themeMode by mutableStateOf("System")
     private var featuredId by mutableStateOf("dd2")
@@ -104,18 +106,21 @@ class LauncherActivity : ComponentActivity() {
                     preferences.edit().putBoolean("default.aspect_fill", enabled).apply()
                     dd1Prefs.edit().putBoolean("aspect_fill", enabled).apply()
                     dd2Prefs.edit().putBoolean(DD2Activity.KEY_ASPECT_FILL, enabled).apply()
+                    dd3Prefs.edit().putBoolean(DD3Activity.KEY_ASPECT_FILL, enabled).apply()
                     refreshState()
                 },
                 onDefaultHideCursor = { enabled ->
                     preferences.edit().putBoolean("default.hide_cursor", enabled).apply()
                     dd1Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     dd2Prefs.edit().putBoolean("hide_cursor", enabled).apply()
+                    dd3Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     refreshState()
                 },
                 onDefaultDragLift = { enabled ->
                     preferences.edit().putBoolean("default.drag_lift", enabled).apply()
                     dd1Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     dd2Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    dd3Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     refreshState()
                 },
                 onGameAspectFill = { id, enabled ->
@@ -132,7 +137,7 @@ class LauncherActivity : ComponentActivity() {
                 },
                 onExportSave = { id ->
                     pendingSaveGameId = id
-                    exportLauncher.launch(if (id == "dd2") "prefs.dat" else "lunchprefs.pref")
+                    exportLauncher.launch(if (id == "dd1") "lunchprefs.pref" else "prefs.dat")
                 },
                 onImportSave = { id ->
                     pendingSaveGameId = id
@@ -151,7 +156,11 @@ class LauncherActivity : ComponentActivity() {
                 onPlay = { id ->
                     preferences.edit().putString("last_played", id).apply()
                     featuredId = id
-                    val target = if (id == "dd2") DD2Activity::class.java else GameActivity::class.java
+                    val target = when (id) {
+                        "dd2" -> DD2Activity::class.java
+                        "dd3" -> DD3Activity::class.java
+                        else -> GameActivity::class.java
+                    }
                     startActivity(Intent(this, target))
                 }
             )
@@ -163,11 +172,17 @@ class LauncherActivity : ComponentActivity() {
         refreshState()
     }
 
-    private fun prefsFor(id: String): SharedPreferences =
-        if (id == "dd2") dd2Prefs else dd1Prefs
+    private fun prefsFor(id: String): SharedPreferences = when (id) {
+        "dd2" -> dd2Prefs
+        "dd3" -> dd3Prefs
+        else -> dd1Prefs
+    }
 
-    private fun saveFileFor(id: String): File =
-        if (id == "dd2") dd2Save else dd1Save
+    private fun saveFileFor(id: String): File = when (id) {
+        "dd2" -> dd2Save
+        "dd3" -> dd3Save
+        else -> dd1Save
+    }
 
     private fun refreshState() {
         themeMode = preferences.getString("theme", "System") ?: "System"
@@ -180,6 +195,7 @@ class LauncherActivity : ComponentActivity() {
 
         val dd1Exists = dd1Save.exists()
         val dd2Exists = dd2Save.exists()
+        val dd3Exists = dd3Save.exists()
 
         games = listOf(
             GameEntry(
@@ -216,7 +232,13 @@ class LauncherActivity : ComponentActivity() {
                 subtitle = "Flo on the Go",
                 year = "2006",
                 iconRes = R.drawable.ic_game_dd3,
-                playable = false
+                playable = true,
+                aspectFill = dd3Prefs.getBoolean(DD3Activity.KEY_ASPECT_FILL, defaults.aspectFill),
+                hideCursor = dd3Prefs.getBoolean("hide_cursor", defaults.hideCursor),
+                dragLift = dd3Prefs.getBoolean("drag_lift", defaults.dragLift),
+                playedMs = preferences.getLong("dd3.played", 0L),
+                savedAtMs = if (dd3Exists) dd3Save.lastModified() else 0L,
+                saveBytes = if (dd3Exists) dd3Save.length() else 0L
             ),
             GameEntry(
                 id = "dd4",

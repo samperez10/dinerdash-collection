@@ -9,3 +9,6 @@ __pycache__/
 *.jks
 /signing/
 /games/dd2/generated/
+/games/dd2/build/
+/games/dd3/generated/
+/games/dd3/build/

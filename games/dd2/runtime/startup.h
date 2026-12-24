@@ -16,7 +16,8 @@ typedef struct {
 typedef struct {
     uint32_t width, height, caps, pixels, refs, attachment;
     uint32_t palette, capacity;
-    bool alpha, indexed, has_private, is_cursor, is_textfield;
+    bool alpha, indexed, has_private, is_cursor, is_textfield, has_colorkey;
+    uint32_t colorkey_lo, colorkey_hi;
     uint8_t private_key[16], private_data[20];
 } Surface;
 
@@ -53,9 +54,29 @@ typedef enum {
     DD2_FILE_LOG,
 } DD2FileKind;
 
+// Per-game PlayFirst Playground configuration. When custom_cfg is false,
+// the shared runtime uses Diner Dash 2's defaults for backward compatibility.
+typedef struct PFGameConfig {
+    bool custom_cfg;
+    uint32_t exe_image_base;
+    uint32_t dll_image_base;
+    const char* exe_name;
+    const char* exe_path;
+    const char* virtual_dir;
+    const char* virtual_save_dir;
+    uint32_t version_ms;
+    uint32_t version_ls;
+    uint32_t cursor_mgr_va;
+    uint32_t audio_worker_entry;
+    uint32_t audio_get_app_va;
+    uint32_t audio_get_snd_va;
+    uint32_t audio_update_va;
+} PFGameConfig;
+
 // One process and its main thread.
 typedef struct DD2Process {
     CpuContext cpu;
+    PFGameConfig cfg;
     struct {
         uint32_t refs, entries;
     } palettes[DD2_MAX_SURFACES];
