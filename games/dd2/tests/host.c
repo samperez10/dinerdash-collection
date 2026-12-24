@@ -104,6 +104,38 @@ static void test_scalar(CpuContext* ctx) {
 
 static jmp_buf display_reached;
 
+static uint32_t heap_call(CpuContext* cpu, const char* name, uint32_t flags, uint32_t value,
+                          uint32_t size) {
+    uint32_t esp = cpu->esp;
+    if (!strcmp(name, "HeapReAlloc"))
+        push32(cpu, size);
+    push32(cpu, value);
+    push32(cpu, flags);
+    push32(cpu, 1);
+    push32(cpu, 0);
+    recomp_import_call(cpu, 0, "kernel32.dll", name);
+    CHECK(cpu->esp == esp);
+    return cpu->eax;
+}
+
+static void test_heap(CpuContext* cpu) {
+    uint32_t block = heap_call(cpu, "HeapAlloc", 0, 17, 0);
+    CHECK(block && !(block & 15));
+    memset(cpu->mem + block, 0xab, 17);
+    CHECK(heap_call(cpu, "HeapReAlloc", 8, block, 31) == block);
+    CHECK(cpu->mem[block + 16] == 0xab && cpu->mem[block + 17] == 0);
+    CHECK(!heap_call(cpu, "HeapReAlloc", 16, block, 128));
+    CHECK(!heap_call(cpu, "HeapReAlloc", 0, block, UINT32_MAX));
+    CHECK(heap_call(cpu, "HeapSize", 0, block, 0) == 31);
+    uint32_t larger = heap_call(cpu, "HeapReAlloc", 8, block, 128);
+    CHECK(larger && larger != block && cpu->mem[larger] == 0xab && !cpu->mem[larger + 127]);
+    CHECK(!heap_call(cpu, "HeapFree", 0, block, 0));
+    uint32_t reused = heap_call(cpu, "HeapAlloc", 8, 25, 0);
+    CHECK(reused == block && !cpu->mem[reused]);
+    CHECK(heap_call(cpu, "HeapFree", 0, reused, 0));
+    CHECK(heap_call(cpu, "HeapFree", 0, larger, 0));
+}
+
 // Use the real PFLib CRT entry points with a guest jump buffer. The saved
 // address is a continuation inside the caller, never a new guest function.
 static void test_longjmp(CpuContext* cpu, uint32_t value) {
@@ -180,18 +212,15 @@ void dd2_create_display(DD2Process* process) {
 
 void dd2_present(DD2Process* process, const Surface* surface) {
     static bool first_seen;
-    if (first_seen) {
-        if (process->palette_count && process->asset_bytes > 1050000) {
-            CHECK(!process->cpu.jumps);
-            puts("PFLib continued presentation after indexed texture loading.");
-            longjmp(display_reached, 1);
-        }
+    // Skip the publisher splash. The next visible frame is the loading panel.
+    if (process->asset_bytes < 900000)
         return;
-    }
+    if (first_seen && process->asset_bytes < 2888630)
+        return;
     CHECK(process->width == 800 && process->height == 600);
     CHECK(surface->width == 800 && surface->height == 600);
     uint8_t* mem = process->cpu.mem;
-    unsigned changed = 0, menu = 0, loading = 0;
+    unsigned changed = 0, menu = 0, loading = 0, right_edge = 0, panel = 0;
     uint32_t bg = mem_rd32(mem, surface->pixels);
     for (unsigned i = 0; i < surface->width * surface->height; i++) {
         uint32_t pixel = mem_rd32(mem, surface->pixels + i * 4);
@@ -199,6 +228,11 @@ void dd2_present(DD2Process* process, const Surface* surface) {
         unsigned red = (pixel >> 16) & 255, blue = pixel & 255;
         if ((pixel ^ bg) & 0xffffff)
             changed++;
+        if (x >= 190 && x < 610 && y >= 230 && y < 450 && red > 210 && ((pixel >> 8) & 255) > 190 &&
+            blue > 170)
+            panel++;
+        if (x >= 700 && (pixel & 0xffffff))
+            right_edge++;
         if (x < 300 && y >= 220 && y < 560 && red > blue + 16)
             menu++;
         if (x >= 300 && x < 520 && y >= 240 && y < 305 && blue > red + 16)
@@ -206,12 +240,20 @@ void dd2_present(DD2Process* process, const Surface* surface) {
     }
     if (!changed)
         return;
+    // The light loading panel covers the customers until the menu is ready.
+    if (first_seen && panel >= 50000)
+        return;
     printf("Presented 800x600 with %u pixels different from the corner after reading %llu bytes.\n",
            changed, (unsigned long long)process->asset_bytes);
-    CHECK(changed > 10000 && process->asset_bytes > 900000);
-    CHECK(menu > 3000 && loading > 1000);
-    if (getenv("DD2_CAPTURE")) {
-        FILE* out = fopen(getenv("DD2_CAPTURE"), "wb");
+    CHECK(changed > 400000 && right_edge > 40000);
+    CHECK(menu > 3000);
+    if (!first_seen)
+        CHECK(loading > 1000 && panel > 75000);
+    else
+        CHECK(process->palette_count && !process->cpu.jumps);
+    const char* capture = getenv(first_seen ? "DD2_MENU_CAPTURE" : "DD2_CAPTURE");
+    if (capture) {
+        FILE* out = fopen(capture, "wb");
         CHECK(out);
         fprintf(out, "P6\n800 600\n255\n");
         for (unsigned i = 0; i < 800 * 600; i++) {
@@ -221,6 +263,10 @@ void dd2_present(DD2Process* process, const Surface* surface) {
             fputc(rgb & 255, out);
         }
         CHECK(!fclose(out));
+    }
+    if (first_seen) {
+        puts("DD2 presented the main menu after loading customer assets.");
+        longjmp(display_reached, 1);
     }
     first_seen = true;
 }
@@ -270,6 +316,7 @@ int main(int argc, char** argv) {
         boot(&process, argv[2]);
     else
         CHECK(argc == 1);
+    test_heap(cpu);
     free(cpu->mem);
     puts("DD2 module and instruction checks passed.");
     return 0;

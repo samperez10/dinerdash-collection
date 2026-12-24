@@ -3,11 +3,12 @@
 #include <stdio.h>
 #define DD2_MAX_FILES 64
 
-#define DD2_MAX_SURFACES 256
+#define DD2_MAX_SURFACES 1024
 typedef struct {
     uint32_t width, height, caps, pixels, refs, attachment;
-    uint32_t palette;
-    bool alpha, indexed;
+    uint32_t palette, capacity;
+    bool alpha, indexed, has_private;
+    uint8_t private_key[16], private_data[20];
 } Surface;
 
 // One process and its main thread for the host initialization test.
@@ -33,7 +34,7 @@ typedef struct {
     uint64_t asset_bytes;
     uint32_t tls[64];
     uint64_t tls_used;
-    uint32_t heap_next;
+    uint32_t heap_next, free_blocks[27];
     uint32_t heaps;
     char title[80];
     uint32_t window_proc;

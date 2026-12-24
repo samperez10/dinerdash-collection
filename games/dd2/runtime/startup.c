@@ -6,17 +6,72 @@
 #include <wctype.h>
 #include <time.h>
 
-static uint32_t allocate(DD2Process* process, uint32_t bytes) {
+// Recycle guest addresses without putting host pointers in translated memory.
+// Each 16-byte header stores the requested size, capacity class, free-list link
+// and owning heap. A zero owner indicates a free block.
+static uint32_t allocate(DD2Process* p, uint32_t owner, uint32_t bytes) {
     const uint32_t end = 0x08000000;
-    uint32_t base = process->heap_next;
-    if (base >= end - 16 || bytes > end - base - 16)
+    if (bytes > (1u << 26))
         return 0;
-    mem_wr32(process->cpu.mem, base, bytes);
-    process->heap_next = (base + bytes + 31u) & ~15u;
+    unsigned bin = 4;
+    while ((1u << bin) < bytes)
+        ++bin;
+    uint32_t capacity = 1u << bin;
+    uint8_t* mem = p->cpu.mem;
+    uint32_t base = p->free_blocks[bin];
+    if (base) {
+        p->free_blocks[bin] = mem_rd32(mem, base + 8);
+        memset(mem + base + 16, 0, bytes);
+    } else {
+        base = p->heap_next;
+        if (base >= end - 16 || capacity > end - base - 16)
+            return 0;
+        p->heap_next = base + 16 + capacity;
+        mem_wr32(mem, base + 4, bin);
+    }
+    mem_wr32(mem, base, bytes);
+    mem_wr32(mem, base + 12, owner);
     return base + 16;
 }
 
-static uint32_t heap_size(CpuContext* cpu, uint32_t ptr) { return mem_rd32(cpu->mem, ptr - 16); }
+static bool heap_valid(DD2Process* p, uint32_t owner, uint32_t ptr) {
+    return owner && !(ptr & 15) && ptr >= 0x01000010 && ptr < p->heap_next &&
+           mem_rd32(p->cpu.mem, ptr - 4) == owner && mem_rd32(p->cpu.mem, ptr - 12) <= 26;
+}
+
+static bool release_block(DD2Process* p, uint32_t owner, uint32_t ptr) {
+    if (!ptr)
+        return true;
+    if (!heap_valid(p, owner, ptr))
+        return false;
+    uint8_t* mem = p->cpu.mem;
+    unsigned bin = mem_rd32(mem, ptr - 12);
+    mem_wr32(mem, ptr - 4, 0);
+    mem_wr32(mem, ptr - 8, p->free_blocks[bin]);
+    p->free_blocks[bin] = ptr - 16;
+    return true;
+}
+
+static uint32_t resize_block(DD2Process* p, uint32_t owner, uint32_t flags, uint32_t src, uint32_t bytes) {
+    uint8_t* mem = p->cpu.mem;
+    if (!heap_valid(p, owner, src))
+        return 0;
+    uint32_t old = mem_rd32(mem, src - 16);
+    if (bytes <= (1u << mem_rd32(mem, src - 12))) {
+        if (bytes > old && (flags & 8))
+            memset(mem + src + old, 0, bytes - old);
+        mem_wr32(mem, src - 16, bytes);
+        return src;
+    }
+    if (flags & 16)
+        return 0;
+    uint32_t dst = allocate(p, owner, bytes);
+    if (dst) {
+        memcpy(mem + dst, mem + src, old);
+        release_block(p, owner, src);
+    }
+    return dst;
+}
 
 // Windows-1252 differs from Latin-1 only in the 0x80..0x9f range.
 static const uint16_t cp1252[32] = {0x20ac, 0x81,   0x201a, 0x192,  0x201e, 0x2026, 0x2020, 0x2021,
@@ -123,21 +178,14 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "HeapCreate")) {
         finish(cpu, 3, ++process->heaps);
     } else if (!strcmp(name, "HeapAlloc")) {
-        finish(cpu, 3, allocate(process, arg(cpu, 2)));
+        finish(cpu, 3, allocate(process, first, arg(cpu, 2)));
     } else if (!strcmp(name, "HeapSize")) {
-        finish(cpu, 3, heap_size(cpu, arg(cpu, 2)));
+        finish(cpu, 3,
+               heap_valid(process, first, arg(cpu, 2)) ? mem_rd32(mem, arg(cpu, 2) - 16) : UINT32_MAX);
     } else if (!strcmp(name, "HeapReAlloc")) {
-        uint32_t src = arg(cpu, 2);
-        uint32_t bytes = arg(cpu, 3);
-        uint32_t dst = allocate(process, bytes);
-        if (src && dst) {
-            uint32_t size = heap_size(cpu, src);
-            memcpy(mem + dst, mem + src, size < bytes ? size : bytes);
-        }
-        finish(cpu, 4, dst);
+        finish(cpu, 4, resize_block(process, first, arg(cpu, 1), arg(cpu, 2), arg(cpu, 3)));
     } else if (!strcmp(name, "HeapFree")) {
-        // The bounded startup arena is released as a whole when the test ends.
-        finish(cpu, 3, 1);
+        finish(cpu, 3, release_block(process, first, arg(cpu, 2)));
     } else if (!strcmp(name, "InitializeCriticalSection") || !strcmp(name, "DeleteCriticalSection") ||
                !strcmp(name, "EnterCriticalSection") || !strcmp(name, "LeaveCriticalSection")) {
         finish(cpu, 1, 0);

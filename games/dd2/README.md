@@ -61,16 +61,22 @@ The SIMD differential check compiles the emitted statements with the host compil
 
 ## M2 initialization fixture
 
-Add `-DDD2_ASSETS="$game/assets"` when configuring CMake to enable the second CTest. Use an absolute path when configuring from a different directory. The workflow downloads the DD2 edition from the private assets-dd2 release and checks its digest.
+Add `-DDD2_ASSETS="$game/assets"` when configuring CMake to enable both asset-backed tests. Use an absolute path when configuring from a different directory. The workflow downloads the DD2 edition from the private assets-dd2 release and checks its digest.
 
 The host exercises DLL process attach, WinMain startup, the PlayFirst window title, the full strings.xml read and the request for IDirectDraw7. Set DD2_TRACE_IMPORTS=1 for a trace. The host supplies a single-threaded bootstrap environment, queues the two workers without scheduling them, reports no sound driver and holds game logs in temporary files. Its bounded allocation arena is reclaimed on process exit. This test ends before surface creation and requires no display.
 
-## M3 headless display
+## M3 headless display and main menu
 
-With DD2_ASSETS configured, dd2_display continues through DirectDraw 7 and Direct3D 7 initialization, PFLib text calibration, texture loading and presentation. It skips uniform black frames and checks the first nonuniform 800×600 frame for red menu text and the blue loading message. To inspect it locally, run the following from games/dd2.
+With DD2_ASSETS configured, dd2_display runs the lifted EXE and DLL through DirectDraw 7 and Direct3D 7 initialization, text calibration, texture loading, the publisher splash and the illustrated loading screen. The test checks the right edge for cropped artwork and waits for the light loading panel to disappear after the pinned edition reads 2,888,630 asset bytes. These are visual regression checks. They do not verify that menu controls respond.
+
+To save both frames locally, run this from games/dd2.
 
 ```sh
-DD2_CAPTURE="$PWD/build/first.ppm" ctest --test-dir build -R dd2_display -V
+DD2_CAPTURE="$PWD/build/loading.ppm" DD2_MENU_CAPTURE="$PWD/build/menu.ppm" ctest --test-dir build -R dd2_display -V
 ```
 
-The software renderer implements the startup subset of 32-bit and indexed 8-bit surfaces, line lists and transformed triangle fans. It uses point sampling and source alpha blending. The initial capture shows text on black. Background artwork, later animation, input, persistence and Android rendering remain unverified. After capturing the first frame the test waits for an 8-bit palette and further presentation. The binding test also exercises the translated MSVC memory copy routine and both zero and nonzero longjmp return values. PFLib restores its guest registers before the host unwinds to the matching active _setjmp3 site. No capture or game data is checked in.
+The software renderer handles 32-bit and indexed 8-bit surfaces, line lists and transformed triangle fans. D3DX needs texture metadata, correctly pitched source rows and DDCAPS2_WIDESURFACES for textures wider than the display. The renderer uses point sampling and source alpha blending. The guest heap recycles freed blocks by size class and the renderer reuses released pixel buffers. Both arenas are bounded.
+
+The binding test exercises the translated MSVC memory copy routine, zero and nonzero longjmp return values, heap growth, failed reallocations and block reuse. PFLib restores guest registers before the host unwinds to the matching active _setjmp3 site.
+
+Input, gameplay, saves, audio, long-running resource management and the Android display path remain unverified. No captures or game data are checked in.

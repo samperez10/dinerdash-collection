@@ -75,14 +75,32 @@ static void describe(uint8_t* mem, uint32_t addr, const Surface* surface) {
     mem_wr32(mem, addr + 104, surface->caps);
 }
 
-static uint32_t create_surface(DD2Process* process, uint32_t w, uint32_t h, uint32_t caps) {
-    if (process->surface_count == DD2_MAX_SURFACES || !w || !h || w > 4096 || h > 4096 ||
-        PIXEL_LIMIT - process->next_pixel < w * h * 4)
-        recomp_unimplemented(&process->cpu, 0, "invalid surface size or surface arena full");
-    uint32_t index = process->surface_count++;
-    Surface* surface = &process->surfaces[index];
-    *surface = (Surface){.width = w, .height = h, .caps = caps, .pixels = process->next_pixel, .refs = 1};
-    process->next_pixel += w * h * 4;
+static uint32_t create_surface(DD2Process* process, uint32_t w, uint32_t h, uint32_t caps, bool indexed) {
+    if (!w || !h || w > 4096 || h > 4096)
+        recomp_unimplemented(&process->cpu, 0, "invalid surface size");
+    Surface desc = {.width = w, .height = h, .caps = caps, .refs = 1, .indexed = indexed};
+    uint32_t bytes = pitch(&desc) * h;
+    // Retain released allocations and choose the smallest block that fits.
+    uint32_t index = process->surface_count;
+    for (uint32_t i = 0; i < process->surface_count; i++) {
+        Surface* free_slot = &process->surfaces[i];
+        if (!free_slot->refs && free_slot->capacity >= bytes &&
+            (index == process->surface_count || free_slot->capacity < process->surfaces[index].capacity))
+            index = i;
+    }
+    if (index == process->surface_count) {
+        if (index >= DD2_MAX_SURFACES || bytes > PIXEL_LIMIT - process->next_pixel)
+            recomp_unimplemented(&process->cpu, index, "surface arena full");
+        process->surface_count++;
+        desc.pixels = process->next_pixel;
+        desc.capacity = bytes;
+        process->next_pixel += bytes;
+    } else {
+        desc.pixels = process->surfaces[index].pixels;
+        desc.capacity = process->surfaces[index].capacity;
+        memset(process->cpu.mem + desc.pixels, 0, bytes);
+    }
+    process->surfaces[index] = desc;
     uint32_t address = SURFACE_OBJECTS + 4 * index;
     object(process->cpu.mem, address, SURFACE_TABLE, SURFACE_METHODS);
     if (getenv("DD2_TRACE_IMPORTS"))
@@ -478,14 +496,24 @@ static void display_method(DD2Process* process, uint32_t method) {
             w = process->width;
             h = process->height;
         }
-        uint32_t address = create_surface(process, w, h, caps);
-        lookup(process, address)->indexed = (mem_rd32(mem, first + 76) & 0x20) != 0;
+        uint32_t address = create_surface(process, w, h, caps, (mem_rd32(mem, first + 76) & 0x20) != 0);
+        // PFLib supplies decoded pixels in a temporary system-memory surface.
+        // Its source pitch can exceed the displayed width.
+        if (mem_rd32(mem, first + 4) & 0x800) {
+            Surface* target = lookup(process, address);
+            uint32_t ptr = mem_rd32(mem, first + 36), stride = mem_rd32(mem, first + 16);
+            uint32_t bytes = w * (target->indexed ? 1 : 4);
+            if (!ptr || stride < bytes || (uint64_t)ptr + (uint64_t)stride * (h - 1) + bytes > PIXEL_BASE)
+                recomp_unimplemented(cpu, ptr, "invalid upload bounds");
+            for (uint32_t y = 0; y < h; y++)
+                memcpy(mem + target->pixels + y * pitch(target), mem + ptr + y * stride, bytes);
+        }
         lookup(process, address)->alpha = (mem_rd32(mem, first + 76) & 1) != 0;
         mem_wr32(mem, arg(cpu, 2), address);
         if (caps & 0x200) {
             process->primary = address;
             if (caps & 0x10)
-                process->backbuffer = create_surface(process, w, h, 0x2004);
+                process->backbuffer = create_surface(process, w, h, 0x2004, false);
             lookup(process, address)->attachment = process->backbuffer;
         }
         finish(cpu, 4, 0);
@@ -508,6 +536,7 @@ static void display_method(DD2Process* process, uint32_t method) {
             if (size < 68 || size > 380)
                 recomp_unimplemented(cpu, dst, "invalid DDCAPS size");
             memset(mem + dst + 4, 0, size - 4);
+            mem_wr32(mem, dst + 8, 0x1000); // DDCAPS2_WIDESURFACES: textures may exceed screen width.
             mem_wr32(mem, dst + 60, PIXEL_LIMIT - PIXEL_BASE);
             mem_wr32(mem, dst + 64, PIXEL_LIMIT - process->next_pixel);
         }
@@ -687,12 +716,36 @@ static void surface_method(DD2Process* process, uint32_t method) {
     case 24:
         finish(cpu, 1, 0);
         break; // IsLost
-    case 25:   // Lock
-        describe(cpu->mem, arg(cpu, 2), surface);
+    case 25: { // Lock
+        uint32_t out = arg(cpu, 2);
+        describe(cpu->mem, out, surface);
+        if (first) {
+            uint32_t x = mem_rd32(cpu->mem, first), y = mem_rd32(cpu->mem, first + 4);
+            uint32_t right = mem_rd32(cpu->mem, first + 8), bottom = mem_rd32(cpu->mem, first + 12);
+            if (right > surface->width || bottom > surface->height || x >= right || y >= bottom)
+                recomp_unimplemented(cpu, first, "invalid lock rectangle");
+            mem_wr32(cpu->mem, out + 36,
+                     surface->pixels + y * pitch(surface) + x * (surface->indexed ? 1 : 4));
+        }
         finish(cpu, 5, 0);
         break;
-    case 40:
-    case 41: // PageLock and PageUnlock on resident host memory
+    }
+    case 40: // SetPrivateData: D3DX texture metadata
+        if (arg(cpu, 3) != sizeof(surface->private_data) || arg(cpu, 4))
+            recomp_unimplemented(cpu, method, "unexpected private data");
+        memcpy(surface->private_key, cpu->mem + first, 16);
+        memcpy(surface->private_data, cpu->mem + arg(cpu, 2), sizeof(surface->private_data));
+        surface->has_private = true;
+        finish(cpu, 5, 0);
+        break;
+    case 41: // GetPrivateData
+        if (!surface->has_private || memcmp(surface->private_key, cpu->mem + first, 16) ||
+            mem_rd32(cpu->mem, arg(cpu, 3)) < sizeof(surface->private_data))
+            recomp_unimplemented(cpu, method, "unknown texture metadata");
+        memcpy(cpu->mem + arg(cpu, 2), surface->private_data, sizeof(surface->private_data));
+        mem_wr32(cpu->mem, arg(cpu, 3), sizeof(surface->private_data));
+        finish(cpu, 4, 0);
+        break;
     case 32:
         finish(cpu, 2, 0);
         break; // Unlock
