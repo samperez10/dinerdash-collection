@@ -79,4 +79,17 @@ The software renderer handles 32-bit and indexed 8-bit surfaces, line lists and 
 
 The binding test exercises the translated MSVC memory copy routine, zero and nonzero longjmp return values, heap growth, failed reallocations and block reuse. PFLib restores guest registers before the host unwinds to the matching active _setjmp3 site.
 
-Input, gameplay, saves, audio, long-running resource management and the Android display path remain unverified. No captures or game data are checked in.
+## M4 interactive input, saves, and gameplay
+
+With `DD2_ASSETS` configured, `dd2_playtest` and `dd2_save_persistence` exercise the full interactive Win32 message queue (`PeekMessageA`, `DispatchMessageA`, `MsgWaitForMultipleObjects`), writable save-directory mapping (`prefs.dat`), `version.dll` reporting retail version `1.0.0.228`, palette slot recycling, and the fast axis-aligned quad blitter.
+
+- `dd2_playtest` navigates Options, Credits, How To Play (pages 1–2), High Scores, Story Mode, profile creation (`FLO`), intro comics (pages 1–2), DinerTown restaurant map, Level 1 intro, Level 1 live gameplay (dragging and seating a customer group at a table), and the Pause dialog, verifying `prefs.dat` is written.
+- `dd2_save_persistence` boots a second process against the same save directory to confirm `FLO` persists across restarts (passing `dinerdash2.exe`'s version check), opens Choose Player, Endless Shift restaurant selection, Choose Difficulty, and the Quit confirmation modal.
+
+## M5 DirectSound 7 software audio mixer
+
+`runtime/audio.c` implements `IDirectSound`, `IDirectSoundBuffer`, and `IDirectSoundNotify` COM vtables backed by a mutex-protected stereo 44.1 kHz PCM mixer with linear resampling, DirectSound millibel volume/pan attenuation, and cooperative single-threaded streaming Vorbis refill (`dd2_audio_tick` pumping `sub_10048d40`). `dd2_audio` verifies non-zero decoded menu music and button click SFX across both ring-buffer halves as well as clean pause muting.
+
+## M6–M7 Android native runtime and collection integration
+
+`games/dd2/android/` builds `libdinerdash2.so` (`dd2_android_jni.cpp`) alongside DD1's `libdinerdash.so` via the root `CMakeLists.txt`. `DD2Activity` runs DD2 in immersive landscape with EGL+GLES2 presentation (4:3 or Fill), `AAssetManager`-backed asset reads, `miniaudio` audio output, touch drag-lift, soft-keyboard IME support, and the capability-driven shared `FloatingMenuOverlay` (`Capabilities.DD2`). `prepare.sh` stages both DD1 and DD2 assets and generates launcher artwork into the ignored `inputs/` directory. No captures or game data are checked in.

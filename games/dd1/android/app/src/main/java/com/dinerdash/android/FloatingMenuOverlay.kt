@@ -37,15 +37,42 @@ import kotlin.math.roundToInt
  */
 class FloatingMenuOverlay(
     context: Context,
-    private val callbacks: Callbacks
+    private val callbacks: Callbacks,
+    private val capabilities: Capabilities = Capabilities.DD1
 ) : FrameLayout(context) {
 
+    data class Capabilities(
+        val displayMode: Boolean = true,
+        val hideCursor: Boolean = true,
+        val dragLift: Boolean = true,
+        val keyboardToggle: Boolean = false,
+        val cheats: Boolean = false
+    ) {
+        companion object {
+            val DD1 = Capabilities(
+                displayMode = true,
+                hideCursor = true,
+                dragLift = true,
+                keyboardToggle = false,
+                cheats = true
+            )
+            val DD2 = Capabilities(
+                displayMode = true,
+                hideCursor = true,
+                dragLift = true,
+                keyboardToggle = true,
+                cheats = false
+            )
+        }
+    }
+
     interface Callbacks {
-        fun onToggleCheatMode(enabled: Boolean)
-        fun onWinLevel()
-        fun onUnlockAllLevels()
-        fun onToggleFreezePatience(enabled: Boolean)
-        fun onToggleTurboFlo(enabled: Boolean)
+        fun onToggleCheatMode(enabled: Boolean) {}
+        fun onWinLevel() {}
+        fun onUnlockAllLevels() {}
+        fun onToggleFreezePatience(enabled: Boolean) {}
+        fun onToggleTurboFlo(enabled: Boolean) {}
+        fun onToggleKeyboard() {}
         fun onToggleAspectFill(aspectFill: Boolean)
         fun onToggleHideCursor(hide: Boolean)
         fun onToggleDragLift(enabled: Boolean)
@@ -94,14 +121,15 @@ class FloatingMenuOverlay(
     private val drawerContainer: FrameLayout
     private val drawerWidthPx = dp(248)
 
-    private lateinit var rowCheatMode: ToggleRow
-    private lateinit var rowWinLevel: ActionRow
-    private lateinit var rowUnlockAll: ActionRow
-    private lateinit var rowFreezePatience: ToggleRow
-    private lateinit var rowTurboFlo: ToggleRow
-    private lateinit var rowDisplayMode: ToggleRow
-    private lateinit var rowHideCursor: ToggleRow
-    private lateinit var rowDragLift: ToggleRow
+    private var rowCheatMode: ToggleRow? = null
+    private var rowWinLevel: ActionRow? = null
+    private var rowUnlockAll: ActionRow? = null
+    private var rowFreezePatience: ToggleRow? = null
+    private var rowTurboFlo: ToggleRow? = null
+    private var rowDisplayMode: ToggleRow? = null
+    private var rowHideCursor: ToggleRow? = null
+    private var rowDragLift: ToggleRow? = null
+    private var rowKeyboard: ActionRow? = null
 
     private val idleFadeRunnable = Runnable {
         if (!expanded) {
@@ -212,62 +240,70 @@ class FloatingMenuOverlay(
         list.addView(header)
 
         // Section 1: Display & touch
-        list.addView(makeSectionLabel("Display & touch", topPadDp = 2))
-        rowDisplayMode = ToggleRow("Display mode", onLabel = "FILL", offLabel = "4:3") {
-            val next = !state.aspectFill
-            state = state.copy(aspectFill = next)
-            callbacks.onToggleAspectFill(next)
-            renderState()
+        if (capabilities.displayMode || capabilities.hideCursor || capabilities.dragLift || capabilities.keyboardToggle) {
+            list.addView(makeSectionLabel("Display & touch", topPadDp = 2))
+            if (capabilities.displayMode) {
+                rowDisplayMode = ToggleRow("Display mode", onLabel = "FILL", offLabel = "4:3") {
+                    val next = !state.aspectFill
+                    state = state.copy(aspectFill = next)
+                    callbacks.onToggleAspectFill(next)
+                    renderState()
+                }.also { list.addView(it.view, rowLp()) }
+            }
+            if (capabilities.hideCursor) {
+                rowHideCursor = ToggleRow("Hide mouse cursor") {
+                    val next = !state.hideCursor
+                    state = state.copy(hideCursor = next)
+                    callbacks.onToggleHideCursor(next)
+                    renderState()
+                }.also { list.addView(it.view, rowLp()) }
+            }
+            if (capabilities.dragLift) {
+                rowDragLift = ToggleRow("Drag lift offset") {
+                    val next = !state.dragLift
+                    state = state.copy(dragLift = next)
+                    callbacks.onToggleDragLift(next)
+                    renderState()
+                }.also { list.addView(it.view, rowLp()) }
+            }
+            if (capabilities.keyboardToggle) {
+                rowKeyboard = ActionRow("Toggle keyboard") {
+                    callbacks.onToggleKeyboard()
+                    close()
+                }.also { list.addView(it.view, rowLp()) }
+            }
         }
-        rowHideCursor = ToggleRow("Hide mouse cursor") {
-            val next = !state.hideCursor
-            state = state.copy(hideCursor = next)
-            callbacks.onToggleHideCursor(next)
-            renderState()
-        }
-        rowDragLift = ToggleRow("Drag lift offset") {
-            val next = !state.dragLift
-            state = state.copy(dragLift = next)
-            callbacks.onToggleDragLift(next)
-            renderState()
-        }
-        list.addView(rowDisplayMode.view, rowLp())
-        list.addView(rowHideCursor.view, rowLp())
-        list.addView(rowDragLift.view, rowLp())
 
-        // Section 3: Cheats
-        list.addView(makeSectionLabel("Cheats", topPadDp = 14))
-        rowCheatMode = ToggleRow("Cheat mode") {
-            val next = !state.cheatMode
-            state = state.copy(cheatMode = next)
-            callbacks.onToggleCheatMode(next)
-            renderState()
+        // Section 2: Cheats (only shown for games declaring cheat capabilities)
+        if (capabilities.cheats) {
+            list.addView(makeSectionLabel("Cheats", topPadDp = 14))
+            rowCheatMode = ToggleRow("Cheat mode") {
+                val next = !state.cheatMode
+                state = state.copy(cheatMode = next)
+                callbacks.onToggleCheatMode(next)
+                renderState()
+            }.also { list.addView(it.view, rowLp()) }
+            rowWinLevel = ActionRow("Win current level") {
+                callbacks.onWinLevel()
+                close()
+            }.also { list.addView(it.view, rowLp()) }
+            rowUnlockAll = ActionRow("Unlock all 50 levels") {
+                callbacks.onUnlockAllLevels()
+                close()
+            }.also { list.addView(it.view, rowLp()) }
+            rowFreezePatience = ToggleRow("Freeze patience") {
+                val next = !state.freezePatience
+                state = state.copy(freezePatience = next)
+                callbacks.onToggleFreezePatience(next)
+                renderState()
+            }.also { list.addView(it.view, rowLp()) }
+            rowTurboFlo = ToggleRow("Turbo Flo speed") {
+                val next = !state.turboFlo
+                state = state.copy(turboFlo = next)
+                callbacks.onToggleTurboFlo(next)
+                renderState()
+            }.also { list.addView(it.view, rowLp()) }
         }
-        rowWinLevel = ActionRow("Win current level") {
-            callbacks.onWinLevel()
-            close()
-        }
-        rowUnlockAll = ActionRow("Unlock all 50 levels") {
-            callbacks.onUnlockAllLevels()
-            close()
-        }
-        rowFreezePatience = ToggleRow("Freeze patience") {
-            val next = !state.freezePatience
-            state = state.copy(freezePatience = next)
-            callbacks.onToggleFreezePatience(next)
-            renderState()
-        }
-        rowTurboFlo = ToggleRow("Turbo Flo speed") {
-            val next = !state.turboFlo
-            state = state.copy(turboFlo = next)
-            callbacks.onToggleTurboFlo(next)
-            renderState()
-        }
-        list.addView(rowCheatMode.view, rowLp())
-        list.addView(rowWinLevel.view, rowLp())
-        list.addView(rowUnlockAll.view, rowLp())
-        list.addView(rowFreezePatience.view, rowLp())
-        list.addView(rowTurboFlo.view, rowLp())
 
         scroll.addView(list, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         drawerContainer.addView(scroll, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -397,15 +433,15 @@ class FloatingMenuOverlay(
     }
 
     private fun renderState() {
-        rowDisplayMode.setChecked(state.aspectFill)
-        rowHideCursor.setChecked(state.hideCursor)
-        rowDragLift.setChecked(state.dragLift)
+        rowDisplayMode?.setChecked(state.aspectFill)
+        rowHideCursor?.setChecked(state.hideCursor)
+        rowDragLift?.setChecked(state.dragLift)
 
-        rowCheatMode.setChecked(state.cheatMode)
-        rowWinLevel.setEnabledState(state.inPlay)
-        rowUnlockAll.setEnabledState(true)
-        rowFreezePatience.setChecked(state.freezePatience)
-        rowTurboFlo.setChecked(state.turboFlo)
+        rowCheatMode?.setChecked(state.cheatMode)
+        rowWinLevel?.setEnabledState(state.inPlay)
+        rowUnlockAll?.setEnabledState(true)
+        rowFreezePatience?.setChecked(state.freezePatience)
+        rowTurboFlo?.setChecked(state.turboFlo)
     }
 
     private fun makeSectionLabel(text: String, topPadDp: Int): TextView {

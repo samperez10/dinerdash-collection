@@ -25,10 +25,10 @@ android {
         res.srcDir rootProject.file("inputs/res")
         assets.srcDir rootProject.file('inputs/assets')
     }
-    androidResources { noCompress += ['dcr', 'cct'] }
+    androidResources { noCompress += ['dcr', 'cct', 'ogg', 'bin'] }
     externalNativeBuild {
         cmake {
-            path new File(dd1, 'cpp/CMakeLists.txt')
+            path rootProject.file('CMakeLists.txt')
             version '3.22.1'
         }
     }
