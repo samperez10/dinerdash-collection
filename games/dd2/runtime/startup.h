@@ -6,12 +6,17 @@
 #define DD2_MAX_SURFACES 256
 typedef struct {
     uint32_t width, height, caps, pixels, refs, attachment;
-    bool alpha;
+    uint32_t palette;
+    bool alpha, indexed;
 } Surface;
 
 // One process and its main thread for the host initialization test.
 typedef struct {
     CpuContext cpu;
+    struct {
+        uint32_t refs, entries;
+    } palettes[DD2_MAX_SURFACES];
+    uint32_t palette_count;
     Surface surfaces[DD2_MAX_SURFACES];
     uint32_t surface_count, next_pixel, primary, backbuffer, render_target;
     bool test_graphics;

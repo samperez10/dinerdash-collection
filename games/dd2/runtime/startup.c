@@ -96,6 +96,10 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
             fprintf(stderr, "load: %s\n", mem + first);
         cpu->last_error = 126;
         finish(cpu, 1, 0);
+    } else if (!strcmp(name, "OutputDebugStringA")) {
+        if (getenv("DD2_TRACE_IMPORTS") || getenv("DD2_TRACE_DEBUG"))
+            fprintf(stderr, "guest: %.512s\n", mem + first);
+        finish(cpu, 1, 0);
     } else if (!strcmp(name, "WaitForSingleObject")) {
         if (first <= 0x4000 || first > 0x4000 + process->mutex_count)
             recomp_unimplemented(cpu, slot, "wait on unknown handle");

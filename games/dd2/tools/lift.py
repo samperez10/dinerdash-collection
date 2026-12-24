@@ -935,6 +935,14 @@ class Lifter:
             op0 = ops[0]
             if op0.type == cx86.X86_OP_IMM:
                 tgt = op0.imm & 0xFFFFFFFF
+                if tgt == 0x1009C0B4:  # PFLib's statically linked MSVC _setjmp3
+                    slot = self._guest_jumps
+                    self._guest_jumps += 1
+                    return (
+                        f"push32(ctx, 0x{nxt:08x}u); sub_1009c0b4(ctx); "
+                        f"guest_save_jump(ctx, &sites[{slot}], ctx->edx, 0x{nxt:08x}u); "
+                        f"if (setjmp(sites[{slot}].host) != 0) {{ /* guest CRT restored ctx */ }}"
+                    )
                 if tgt in self.setjmp_thunks:
                     jidx = self._fn_setjmp_count
                     self._fn_setjmp_count += 1
@@ -966,6 +974,8 @@ class Lifter:
             return f"{{ uint32_t _t = {self.read_op(op0, 4)}; push32(ctx, 0x{nxt:08x}u); recomp_dispatch(ctx, _t); }}"
 
         if m == "jmp":
+            if va == 0x1009C0AD:  # Final transfer from PFLib longjmp
+                return "guest_resume_jump(ctx, ctx->edx, mem_rd32(ctx->mem, ctx->edx + 20)); return;"
             op0 = ops[0]
             if op0.type == cx86.X86_OP_IMM:
                 tgt = op0.imm & 0xFFFFFFFF
@@ -1256,6 +1266,7 @@ class Lifter:
         )
         owned_set = set(vas)
         self._fn_setjmp_count = 0
+        self._guest_jumps = 0
         lines: List[str] = [f"void sub_{entry:06x}(CpuContext* ctx) {{"]
         body_lines: List[str] = []
         if vas and vas[0] != entry:
@@ -1285,6 +1296,19 @@ class Lifter:
                     else:
                         body_lines.append(f"    recomp_dispatch(ctx, 0x{nxt:08x}u); return;")
 
+        if self._guest_jumps:
+            # The wrapper owns the jump buffers so all exits restore the parent
+            # chain, including indirect tail calls and early returns.
+            lines = [
+                f"static void jump_body_{entry:x}(CpuContext* ctx, GuestJump* sites);",
+                f"void sub_{entry:06x}(CpuContext* ctx) {{",
+                "    GuestJump* parent = ctx->jumps;",
+                f"    GuestJump sites[{self._guest_jumps}];",
+                f"    jump_body_{entry:x}(ctx, sites);",
+                "    ctx->jumps = parent;",
+                "}",
+                f"static void jump_body_{entry:x}(CpuContext* ctx, GuestJump* sites) {{",
+            ]
         if self._fn_setjmp_count > 0:
             lines.append(f"    jmp_buf _recomp_jb[{self._fn_setjmp_count}];")
         lines.extend(body_lines)

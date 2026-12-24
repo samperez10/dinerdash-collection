@@ -29,7 +29,16 @@ typedef union Xmm {
     double f64[2];
 } Xmm;
 
+// Active guest _setjmp3 sites live in the caller's wrapper. A guest longjmp
+// restores registers in the translated CRT, then unwinds matching host frames.
+typedef struct GuestJump {
+    jmp_buf host;
+    uint32_t env, resume;
+    struct GuestJump* previous;
+} GuestJump;
+
 typedef struct CpuContext {
+    GuestJump* jumps;
     uint8_t* mem;       /* Base pointer of 4 GB PROT_NONE mmap guest arena */
     uint32_t eax;
     uint32_t ecx;
@@ -82,6 +91,27 @@ void recomp_dispatch_external(CpuContext* ctx, uint32_t va);
 void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym);
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* msg);
 void recomp_cpuid(CpuContext* ctx);
+
+static inline void guest_save_jump(CpuContext* ctx, GuestJump* site, uint32_t env, uint32_t resume) {
+    GuestJump** link = &ctx->jumps;
+    while (*link && *link != site)
+        link = &(*link)->previous;
+    if (*link) *link = site->previous;
+    site->env = env;
+    site->resume = resume;
+    site->previous = ctx->jumps;
+    ctx->jumps = site;
+}
+
+static inline void guest_resume_jump(CpuContext* ctx, uint32_t env, uint32_t resume) {
+    for (GuestJump* site = ctx->jumps; site; site = site->previous) {
+        if (site->env == env && site->resume == resume) {
+            ctx->jumps = site;
+            longjmp(site->host, 1);
+        }
+    }
+    recomp_unimplemented(ctx, resume, "no active _setjmp3 site");
+}
 void recomp_rdtsc(CpuContext* ctx);
 void recomp_setjmp_save(CpuContext* ctx, uint32_t env_va, jmp_buf* host_jb, uint32_t ret_va);
 void recomp_setjmp_restore(CpuContext* ctx, int val);

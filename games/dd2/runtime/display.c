@@ -11,6 +11,9 @@ enum {
     D3D_OBJECT = 0x75000,
     D3D_TABLE = 0x76000,
     DEVICE_OBJECT = 0x77000,
+    PALETTE_OBJECTS = 0x79000,
+    PALETTE_TABLE = 0x7a000,
+    PALETTE_METHODS = 0x30004000,
     DEVICE_TABLE = 0x78000,
     D3D_METHODS = 0x30002000,
     DEVICE_METHODS = 0x30003000,
@@ -44,15 +47,31 @@ static void pixel_format(uint8_t* mem, uint32_t addr) {
     mem_wr32(mem, addr + 24, 0x0000ff);
 }
 
+static uint32_t pitch(const Surface* surface) {
+    return surface->indexed ? (surface->width + 3) & ~3u : surface->width * 4;
+}
+
+static void surface_format(uint8_t* mem, uint32_t addr, const Surface* surface) {
+    pixel_format(mem, addr);
+    if (surface->indexed) {
+        mem_wr32(mem, addr + 4, 0x60);
+        mem_wr32(mem, addr + 12, 8);
+        memset(mem + addr + 16, 0, 16);
+    } else if (surface->alpha) {
+        mem_wr32(mem, addr + 4, 0x41);
+        mem_wr32(mem, addr + 28, 0xff000000);
+    }
+}
+
 static void describe(uint8_t* mem, uint32_t addr, const Surface* surface) {
     memset(mem + addr, 0, 124);
     mem_wr32(mem, addr, 124);
     mem_wr32(mem, addr + 4, 0x180f);
     mem_wr32(mem, addr + 8, surface->height);
     mem_wr32(mem, addr + 12, surface->width);
-    mem_wr32(mem, addr + 16, surface->width * 4);
+    mem_wr32(mem, addr + 16, pitch(surface));
     mem_wr32(mem, addr + 36, surface->pixels);
-    pixel_format(mem, addr + 72);
+    surface_format(mem, addr + 72, surface);
     mem_wr32(mem, addr + 104, surface->caps);
 }
 
@@ -382,6 +401,42 @@ static void device_method(DD2Process* process, uint32_t method) {
     }
 }
 
+static unsigned palette_index(DD2Process* p, uint32_t addr) {
+    uint32_t offset = addr - PALETTE_OBJECTS;
+    if ((offset & 3) || offset / 4 >= p->palette_count || !p->palettes[offset / 4].refs)
+        recomp_unimplemented(&p->cpu, addr, "invalid palette");
+    return offset / 4;
+}
+
+static void palette_method(DD2Process* p, uint32_t method) {
+    CpuContext* cpu = &p->cpu;
+    unsigned index = palette_index(p, arg(cpu, 0));
+    switch (method) {
+    case 1:
+        finish(cpu, 1, ++p->palettes[index].refs);
+        break;
+    case 2:
+        finish(cpu, 1, --p->palettes[index].refs);
+        break;
+    case 4:
+    case 6: { // GetEntries / SetEntries
+        uint32_t start = arg(cpu, 2), count = arg(cpu, 3);
+        if (arg(cpu, 1) || start > 256 || count > 256 - start || !arg(cpu, 4))
+            recomp_unimplemented(cpu, method, "invalid palette range");
+        uint8_t* entries = cpu->mem + p->palettes[index].entries + 4 * start;
+        uint8_t* buffer = cpu->mem + arg(cpu, 4);
+        if (method == 4)
+            memmove(buffer, entries, count * 4);
+        else
+            memmove(entries, buffer, count * 4);
+        finish(cpu, 5, 0);
+        break;
+    }
+    default:
+        recomp_unimplemented(cpu, method, "IDirectDrawPalette method");
+    }
+}
+
 static void display_method(DD2Process* process, uint32_t method) {
     CpuContext* cpu = &process->cpu;
     uint8_t* mem = cpu->mem;
@@ -400,6 +455,21 @@ static void display_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, 0);
         break;
     }
+    case 5: { // CreatePalette
+        if (first != 0x44 || !arg(cpu, 2) || process->palette_count == DD2_MAX_SURFACES ||
+            PIXEL_LIMIT - process->next_pixel < 1024)
+            recomp_unimplemented(cpu, first, "unsupported palette");
+        uint32_t index = process->palette_count++;
+        uint32_t address = PALETTE_OBJECTS + 4 * index;
+        object(mem, address, PALETTE_TABLE, PALETTE_METHODS);
+        process->palettes[index].refs = 1;
+        process->palettes[index].entries = process->next_pixel;
+        memcpy(mem + process->next_pixel, mem + arg(cpu, 2), 1024);
+        process->next_pixel += 1024;
+        mem_wr32(mem, arg(cpu, 3), address);
+        finish(cpu, 5, 0);
+        break;
+    }
     case 6: { // CreateSurface
         uint32_t caps = mem_rd32(mem, first + 104);
         uint32_t w = mem_rd32(mem, first + 12);
@@ -409,6 +479,7 @@ static void display_method(DD2Process* process, uint32_t method) {
             h = process->height;
         }
         uint32_t address = create_surface(process, w, h, caps);
+        lookup(process, address)->indexed = (mem_rd32(mem, first + 76) & 0x20) != 0;
         lookup(process, address)->alpha = (mem_rd32(mem, first + 76) & 1) != 0;
         mem_wr32(mem, arg(cpu, 2), address);
         if (caps & 0x200) {
@@ -470,6 +541,29 @@ static void display_method(DD2Process* process, uint32_t method) {
     }
 }
 
+static void copy_rect(DD2Process* p, Surface* dst, unsigned x, unsigned y, Surface* src, unsigned sx,
+                      unsigned sy, unsigned width, unsigned height) {
+    uint8_t* mem = p->cpu.mem;
+    if (dst->indexed && !src->indexed)
+        recomp_unimplemented(&p->cpu, 0, "quantized blit");
+    for (unsigned row = 0; row < height; row++) {
+        uint8_t* out = mem + dst->pixels + (y + row) * pitch(dst) + x * (dst->indexed ? 1 : 4);
+        uint8_t* in = mem + src->pixels + (sy + row) * pitch(src) + sx * (src->indexed ? 1 : 4);
+        if (src->indexed == dst->indexed)
+            memcpy(out, in, width * (src->indexed ? 1 : 4));
+        else {
+            uint8_t* palette = mem + p->palettes[palette_index(p, src->palette)].entries;
+            for (unsigned i = 0; i < width; i++) {
+                const uint8_t* rgb = palette + in[i] * 4;
+                out[4 * i] = rgb[2];
+                out[4 * i + 1] = rgb[1];
+                out[4 * i + 2] = rgb[0];
+                out[4 * i + 3] = 255;
+            }
+        }
+    }
+}
+
 static void surface_method(DD2Process* process, uint32_t method) {
     CpuContext* cpu = &process->cpu;
     Surface* surface = lookup(process, arg(cpu, 0));
@@ -479,6 +573,12 @@ static void surface_method(DD2Process* process, uint32_t method) {
         finish(cpu, 1, ++surface->refs);
         break;
     case 2:
+        if (!surface->refs)
+            recomp_unimplemented(cpu, method, "released surface");
+        if (surface->refs == 1 && surface->palette) {
+            process->palettes[palette_index(process, surface->palette)].refs--;
+            surface->palette = 0;
+        }
         finish(cpu, 1, --surface->refs);
         break;
     case 3: // AddAttachedSurface
@@ -506,9 +606,7 @@ static void surface_method(DD2Process* process, uint32_t method) {
             if (src == surface || ex > src->width || ey > src->height || sx > ex || sy > ey ||
                 ex - sx != right - left || ey - sy != bottom - top)
                 recomp_unimplemented(cpu, method, "unsupported copy bounds");
-            for (uint32_t row = 0; row < ey - sy; row++)
-                memcpy(cpu->mem + surface->pixels + ((top + row) * surface->width + left) * 4,
-                       cpu->mem + src->pixels + ((sy + row) * src->width + sx) * 4, (ex - sx) * 4);
+            copy_rect(process, surface, left, top, src, sx, sy, ex - sx, ey - sy);
             finish(cpu, 6, 0);
             break;
         }
@@ -517,7 +615,10 @@ static void surface_method(DD2Process* process, uint32_t method) {
         uint32_t color = mem_rd32(cpu->mem, arg(cpu, 5) + 80);
         for (uint32_t y = top; y < bottom; y++)
             for (uint32_t x = left; x < right; x++)
-                mem_wr32(cpu->mem, surface->pixels + (y * surface->width + x) * 4, color);
+                if (surface->indexed)
+                    cpu->mem[surface->pixels + y * pitch(surface) + x] = (uint8_t)color;
+                else
+                    mem_wr32(cpu->mem, surface->pixels + (y * surface->width + x) * 4, color);
         finish(cpu, 6, 0);
         break;
     }
@@ -531,9 +632,7 @@ static void surface_method(DD2Process* process, uint32_t method) {
             sy > ey || first > surface->width || y > surface->height || ex - sx > surface->width - first ||
             ey - sy > surface->height - y)
             recomp_unimplemented(cpu, method, "unsupported BltFast");
-        for (uint32_t row = 0; row < ey - sy; row++)
-            memcpy(cpu->mem + surface->pixels + ((y + row) * surface->width + first) * 4,
-                   cpu->mem + src->pixels + ((sy + row) * src->width + sx) * 4, (ex - sx) * 4);
+        copy_rect(process, surface, first, y, src, sx, sy, ex - sx, ey - sy);
         finish(cpu, 6, 0);
         break;
     }
@@ -563,8 +662,22 @@ static void surface_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, attached ? 0 : 0x887600ffu);
         break;
     }
+    case 20: // GetPalette
+        if (surface->palette)
+            process->palettes[palette_index(process, surface->palette)].refs++;
+        mem_wr32(cpu->mem, first, surface->palette);
+        finish(cpu, 2, surface->palette ? 0 : 0x8876023cu);
+        break;
+    case 31: // SetPalette
+        if (first)
+            process->palettes[palette_index(process, first)].refs++;
+        if (surface->palette)
+            process->palettes[palette_index(process, surface->palette)].refs--;
+        surface->palette = first;
+        finish(cpu, 2, 0);
+        break;
     case 21:
-        pixel_format(cpu->mem, first);
+        surface_format(cpu->mem, first, surface);
         finish(cpu, 2, 0);
         break;
     case 22:
@@ -591,7 +704,9 @@ static void surface_method(DD2Process* process, uint32_t method) {
 void recomp_dispatch_external(CpuContext* cpu, uint32_t va) {
     if (getenv("DD2_TRACE_IMPORTS"))
         fprintf(stderr, "%08x COM target %08x\n", mem_rd32(cpu->mem, cpu->esp), va);
-    if (va - DD_METHODS < 256 && !(va & 3))
+    if (va - PALETTE_METHODS < 256 && !(va & 3))
+        palette_method((DD2Process*)cpu, (va - PALETTE_METHODS) / 4);
+    else if (va - DD_METHODS < 256 && !(va & 3))
         display_method((DD2Process*)cpu, (va - DD_METHODS) / 4);
     else if (va - SURFACE_METHODS < 256 && !(va & 3))
         surface_method((DD2Process*)cpu, (va - SURFACE_METHODS) / 4);

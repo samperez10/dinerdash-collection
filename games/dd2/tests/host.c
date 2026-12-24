@@ -104,6 +104,37 @@ static void test_scalar(CpuContext* ctx) {
 
 static jmp_buf display_reached;
 
+// Use the real PFLib CRT entry points with a guest jump buffer. The saved
+// address is a continuation inside the caller, never a new guest function.
+static void test_longjmp(CpuContext* cpu, uint32_t value) {
+    CpuContext saved = *cpu;
+    GuestJump site;
+    const uint32_t buffer = 0x66000;
+    cpu->fs0 = 0;
+    cpu->esi = 11;
+    cpu->edi = 12;
+    cpu->ebp = 13;
+    cpu->ebx = 14;
+    push32(cpu, 0);
+    push32(cpu, buffer);
+    push32(cpu, 0x10058737);
+    recomp_dispatch(cpu, 0x1009c0b4);
+    CHECK(cpu->eax == 0 && cpu->edx == buffer);
+    guest_save_jump(cpu, &site, buffer, 0x10058737);
+    if (setjmp(site.host) == 0) {
+        cpu->esi = cpu->edi = cpu->ebp = cpu->ebx = 0;
+        cpu->esp -= 64;
+        push32(cpu, value);
+        push32(cpu, buffer);
+        push32(cpu, 0);
+        recomp_dispatch(cpu, 0x1009c038);
+        CHECK(0 && "longjmp returned to its caller");
+    }
+    CHECK(cpu->esp == saved.esp - 8 && cpu->eax == (value ? value : 1));
+    CHECK(cpu->esi == 11 && cpu->edi == 12 && cpu->ebp == 13 && cpu->ebx == 14);
+    *cpu = saved;
+}
+
 // MSVC's short backward copies branch via a negative index into a jump table.
 static void test_memmove(CpuContext* cpu) {
     CpuContext saved = *cpu;
@@ -148,6 +179,15 @@ void dd2_create_display(DD2Process* process) {
 }
 
 void dd2_present(DD2Process* process, const Surface* surface) {
+    static bool first_seen;
+    if (first_seen) {
+        if (process->palette_count && process->asset_bytes > 1050000) {
+            CHECK(!process->cpu.jumps);
+            puts("PFLib continued presentation after indexed texture loading.");
+            longjmp(display_reached, 1);
+        }
+        return;
+    }
     CHECK(process->width == 800 && process->height == 600);
     CHECK(surface->width == 800 && surface->height == 600);
     uint8_t* mem = process->cpu.mem;
@@ -182,7 +222,7 @@ void dd2_present(DD2Process* process, const Surface* surface) {
         }
         CHECK(!fclose(out));
     }
-    longjmp(display_reached, 1);
+    first_seen = true;
 }
 
 static void boot(DD2Process* process, const char* folder) {
@@ -212,6 +252,8 @@ int main(int argc, char** argv) {
     test_bindings(cpu);
     test_scalar(cpu);
     test_memmove(cpu);
+    test_longjmp(cpu, 0);
+    test_longjmp(cpu, 42);
     cpu->fs0 = UINT32_MAX;
     cpu->teb_self = 0x50000;
     cpu->fpu_cw = 0x037f;
