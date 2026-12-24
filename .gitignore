@@ -1,0 +1,10 @@
+.gradle/
+.idea/
+build/
+local.properties
+/inputs/
+/games/dd1/generated/
+__pycache__/
+*.p12
+*.jks
+/signing/
