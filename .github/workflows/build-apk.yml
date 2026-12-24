@@ -1,0 +1,74 @@
+name: Build collection APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: collection-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - name: Prepare DD1 and verify the lifter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pip install pillow pefile
+          gh release download assets-v1 -p dd-assets.tar
+          echo 'b9cd65faff0940008b167ea2d39da4af8e2aec7a8f2df0a9990932d6797b2f55  dd-assets.tar' | sha256sum -c -
+          tar -xf dd-assets.tar -C games/dd1
+          python3 games/dd1/tools/test_lingo_lifter.py
+          bash prepare.sh games/dd1/game
+      - name: Install Android toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+      - name: Assemble and verify signed collection
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/collection.p12
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          EXPECTED_CERT: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          gradle :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk dinerdash-collection-arm64.apk
+          apk=dinerdash-collection-arm64.apk
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify --print-certs "$apk" | grep -F "certificate SHA-256 digest: $EXPECTED_CERT"
+          "$tools/aapt2" dump badging "$apk" | grep -F "package: name='com.dinerdash.collection' versionCode='$GITHUB_RUN_NUMBER'"
+          unzip -t "$apk" assets/game/main.dcr
+          unzip -t "$apk" lib/arm64-v8a/libdinerdash.so
+      - name: Verify DD1 runtime and Level 1
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build libfreetype-dev zlib1g-dev
+          cmake -S games/dd1 -B build_host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_host -j2
+          ./build_host/runtime_unit_tests
+          ./build_host/dd_host_test --game-dir games/dd1/game --save-dir /tmp/dd-save --playtest --dump-dir /tmp/dd-playtest
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk dinerdash-collection-arm64.apk --clobber
+          else
+            gh release create latest-apk dinerdash-collection-arm64.apk --title 'Diner Dash Collection' --notes 'Android ARM64'
+          fi
