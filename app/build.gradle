@@ -12,7 +12,7 @@ android {
         applicationId 'com.dinerdash.collection'
         minSdk 24
         targetSdk 34
-        versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+        versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
         versionName "0.1.${versionCode}"
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild {
@@ -21,7 +21,8 @@ android {
     }
     sourceSets.main {
         java.srcDir new File(dd1, 'java')
-        res.srcDirs += [new File(dd1, 'res'), rootProject.file('inputs/res')]
+        res.srcDir new File(dd1, "res")
+        res.srcDir rootProject.file("inputs/res")
         assets.srcDir rootProject.file('inputs/assets')
     }
     androidResources { noCompress += ['dcr', 'cct'] }
