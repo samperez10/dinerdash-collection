@@ -1,23 +1,24 @@
 package com.dinerdash.collection
 
-import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -25,142 +26,371 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.core.view.WindowCompat
+import androidx.compose.ui.unit.sp
 import java.text.DateFormat
 import java.util.Date
 
 data class GameEntry(
     val id: String,
     val title: String,
-    val shortTitle: String,
     val subtitle: String,
-    val portraitRes: Int,
-    val screenshots: List<Pair<Int, String>>,
-    val fill: Boolean,
-    val played: Long,
-    val saved: Long
+    val year: String,
+    val iconRes: Int,
+    val playable: Boolean,
+    val aspectFill: Boolean = true,
+    val hideCursor: Boolean = true,
+    val dragLift: Boolean = true,
+    val playedMs: Long = 0L,
+    val savedAtMs: Long = 0L,
+    val saveBytes: Long = 0L
 )
+
+data class GlobalDefaults(
+    val aspectFill: Boolean = true,
+    val hideCursor: Boolean = true,
+    val dragLift: Boolean = true
+)
+
+private val TabularStyle = TextStyle(fontFeatureSettings = "tnum")
 
 @Composable
 fun Collection(
     theme: String,
+    versionName: String,
     games: List<GameEntry>,
+    featuredId: String,
+    defaults: GlobalDefaults,
     onTheme: (String) -> Unit,
-    onFill: (String, Boolean) -> Unit,
-    onExport: (String) -> Unit,
+    onDefaultAspectFill: (Boolean) -> Unit,
+    onDefaultHideCursor: (Boolean) -> Unit,
+    onDefaultDragLift: (Boolean) -> Unit,
+    onGameAspectFill: (String, Boolean) -> Unit,
+    onGameHideCursor: (String, Boolean) -> Unit,
+    onGameDragLift: (String, Boolean) -> Unit,
+    onExportSave: (String) -> Unit,
+    onImportSave: (String) -> Unit,
+    onResetSave: (String) -> Unit,
     onPlay: (String) -> Unit
 ) {
-    val dark = theme == "Dark" || (theme == "System" && isSystemInDarkTheme())
-    val view = LocalView.current
-    if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !dark
-                isAppearanceLightNavigationBars = !dark
-            }
+    DinerTheme(themeMode = theme) {
+        val palette = LocalDinerPalette.current
+        val reducedMotion = LocalReducedMotion.current
+
+        var page by rememberSaveable { mutableStateOf("Play") }
+        var previous by rememberSaveable { mutableStateOf("Play") }
+        var selectedGameId by rememberSaveable { mutableStateOf(featuredId) }
+        var pendingResetGame by remember { mutableStateOf<GameEntry?>(null) }
+
+        val openDetails: (String) -> Unit = { id ->
+            selectedGameId = id
+            if (page != "Details") previous = page
+            page = "Details"
         }
-    }
-    val colors = if (dark) darkColorScheme(
-        primary = Color(0xFF74E4D4), secondary = Color(0xFF74E4D4), onPrimary = Color(0xFF003832),
-        background = Color(0xFF101819), surfaceVariant = Color(0xFF203334),
-        onSurfaceVariant = Color(0xFFE2F5F2)
-    ) else lightColorScheme(
-        primary = Color(0xFF00695E), secondary = Color(0xFF00695E), onPrimary = Color.White,
-        background = Color(0xFFF5FAF9), surfaceVariant = Color(0xFFD6F3EC),
-        onSurfaceVariant = Color(0xFF103734)
-    )
-    var page by rememberSaveable { mutableStateOf("Home") }
-    var previous by rememberSaveable { mutableStateOf("Home") }
-    var selectedGameId by rememberSaveable { mutableStateOf(games.firstOrNull()?.id ?: "dd1") }
+        val back: () -> Unit = {
+            page = if (page == "Details") previous else "Play"
+        }
+        BackHandler(enabled = page != "Play", onBack = back)
 
-    val openDetails: (String) -> Unit = { id ->
-        selectedGameId = id
-        previous = page
-        page = "Game details"
-    }
-    val back = { page = if (page == "Game details") previous else "Home" }
-    BackHandler(page != "Home", onBack = back)
+        val playableGames = remember(games) { games.filter { it.playable } }
+        val spotlightGame = playableGames.find { it.id == featuredId } ?: playableGames.first()
+        val detailGame = games.find { it.id == selectedGameId } ?: spotlightGame
 
-    val selectedGame = games.find { it.id == selectedGameId } ?: games.first()
+        val tabs = remember {
+            listOf(
+                NavTab("Play", "Play", Icons.Default.Home),
+                NavTab("Library", "Library", LauncherIcons.GridLibrary),
+                NavTab("Settings", "Settings", Icons.Default.Settings)
+            )
+        }
 
-    MaterialTheme(colorScheme = colors) {
-        Scaffold(
-            containerColor = colors.background,
-            bottomBar = {
-                if (page != "Game details") {
-                    NavigationBar(containerColor = colors.background) {
-                        val sections = listOf(
-                            "Home" to Icons.Default.Home,
-                            "Library" to Icons.Default.List,
-                            "Settings" to Icons.Default.Settings
-                        )
-                        sections.forEach { (name, icon) ->
-                            NavigationBarItem(
-                                selected = page == name,
-                                onClick = { page = name },
-                                icon = { Icon(icon, null) },
-                                label = { Text(name) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    indicatorColor = colors.surfaceVariant,
-                                    selectedIconColor = colors.onSurfaceVariant
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-        ) { insets ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.bgCanvas)
+                .statusBarsPadding()
+        ) {
             Box(
-                Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets),
+                modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.TopCenter
             ) {
                 Crossfade(
                     targetState = page,
-                    label = "Collection screen",
-                    modifier = Modifier.widthIn(max = 920.dp).fillMaxWidth()
+                    animationSpec = tween(if (reducedMotion) 0 else 150),
+                    label = "launcherPage",
+                    modifier = Modifier
+                        .widthIn(max = 920.dp)
+                        .fillMaxSize()
                 ) { current ->
-                    Column(Modifier.padding(horizontal = 20.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (current == "Game details") {
-                                IconButton(onClick = back) { Icon(Icons.Default.ArrowBack, "Back") }
-                            }
-                            Text(
-                                when (current) {
-                                    "Home" -> "Diner Dash Collection"
-                                    "Game details" -> selectedGame.title
-                                    else -> current
-                                },
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        when (current) {
-                            "Library" -> Library(games, openDetails)
-                            "Settings" -> Appearance(theme, onTheme)
-                            "Game details" -> GameDetailsScreen(
-                                game = selectedGame,
-                                onPlay = { onPlay(selectedGame.id) },
-                                onFill = { onFill(selectedGame.id, it) },
-                                onExport = { onExport(selectedGame.id) }
-                            )
-                            else -> HomeScreen(
-                                games = games,
-                                onPlay = onPlay,
-                                onDetails = openDetails
+                    when (current) {
+                        "Play" -> PlayScreen(
+                            versionName = versionName,
+                            spotlight = spotlightGame,
+                            installed = playableGames,
+                            onPlay = onPlay,
+                            onDetails = openDetails
+                        )
+                        "Library" -> LibraryScreen(
+                            games = games,
+                            onOpenDetails = openDetails
+                        )
+                        "Settings" -> SettingsScreen(
+                            theme = theme,
+                            versionName = versionName,
+                            defaults = defaults,
+                            games = playableGames,
+                            totalGamesCount = games.size,
+                            onTheme = onTheme,
+                            onDefaultAspectFill = onDefaultAspectFill,
+                            onDefaultHideCursor = onDefaultHideCursor,
+                            onDefaultDragLift = onDefaultDragLift,
+                            onExportSave = onExportSave,
+                            onImportSave = onImportSave,
+                            onRequestResetSave = { pendingResetGame = it }
+                        )
+                        "Details" -> GameDetailsScreen(
+                            game = detailGame,
+                            onBack = back,
+                            onPlay = { onPlay(detailGame.id) },
+                            onAspectFill = { onGameAspectFill(detailGame.id, it) },
+                            onHideCursor = { onGameHideCursor(detailGame.id, it) },
+                            onDragLift = { onGameDragLift(detailGame.id, it) },
+                            onExportSave = { onExportSave(detailGame.id) },
+                            onImportSave = { onImportSave(detailGame.id) },
+                            onRequestResetSave = { pendingResetGame = detailGame }
+                        )
+                    }
+                }
+            }
+
+            if (page != "Details") {
+                FloatingPillNavBar(
+                    tabs = tabs,
+                    selectedId = page,
+                    onSelect = { page = it },
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
+        }
+
+        pendingResetGame?.let { target ->
+            AlertDialog(
+                onDismissRequest = { pendingResetGame = null },
+                containerColor = palette.bgSurface,
+                titleContentColor = palette.textPrimary,
+                textContentColor = palette.textSecondary,
+                shape = RoundedCornerShape(24.dp),
+                title = {
+                    Text(
+                        text = "Delete ${target.title} save?",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                },
+                text = {
+                    Text(
+                        text = "This permanently removes your saved profile and progress for ${target.title}. This cannot be undone.",
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingResetGame = null }) {
+                        Text("Cancel", color = palette.textSecondary)
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onResetSave(target.id)
+                            pendingResetGame = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.dangerSolid,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Delete save", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayScreen(
+    versionName: String,
+    spotlight: GameEntry,
+    installed: List<GameEntry>,
+    onPlay: (String) -> Unit,
+    onDetails: (String) -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    val scroll = rememberScrollState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
+            .padding(horizontal = 20.dp)
+            .padding(top = 16.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Diner Dash Collection",
+                color = palette.textPrimary,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.3).sp
+            )
+            Text(
+                text = "v$versionName",
+                color = palette.textSecondary,
+                fontSize = 12.5.sp,
+                style = TabularStyle
+            )
+        }
+
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val wide = maxWidth >= 640.dp
+            if (wide) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(Modifier.weight(1.08f)) {
+                        SpotlightCard(
+                            game = spotlight,
+                            onPlay = { onPlay(spotlight.id) },
+                            onDetails = { onDetails(spotlight.id) }
+                        )
+                    }
+                    Column(
+                        Modifier.weight(0.92f),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        SectionHeading("Installed")
+                        InstalledShelf(installed, onPlay, onDetails)
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                    SpotlightCard(
+                        game = spotlight,
+                        onPlay = { onPlay(spotlight.id) },
+                        onDetails = { onDetails(spotlight.id) }
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SectionHeading("Installed")
+                        InstalledShelf(installed, onPlay, onDetails)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpotlightCard(
+    game: GameEntry,
+    onPlay: () -> Unit,
+    onDetails: () -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    val fontScale = LocalDensity.current.fontScale
+    val outerShape = RoundedCornerShape(24.dp)
+
+    Surface(
+        shape = outerShape,
+        color = palette.bgSurface,
+        border = BorderStroke(1.dp, palette.borderSubtle)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(16.dp)) {
+            val stackHeader = maxWidth < 310.dp || fontScale >= 1.5f
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                if (stackHeader) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        GameIconTile(game.iconRes, size = 80.dp, corner = 18.dp)
+                        SpotlightMeta(game)
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GameIconTile(game.iconRes, size = 88.dp, corner = 18.dp)
+                        SpotlightMeta(game, Modifier.weight(1f))
+                    }
+                }
+
+                // Single primary filled CTA per view + trailing game-options icon button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onPlay,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accentSolid,
+                            contentColor = palette.onAccent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 50.dp)
+                            .pressScale()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (game.playedMs > 0L) "Continue" else "Play",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Surface(
+                        onClick = onDetails,
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.bgSurfaceElevated,
+                        border = BorderStroke(1.dp, palette.borderSubtle),
+                        modifier = Modifier
+                            .size(50.dp)
+                            .pressScale()
+                            .semantics { contentDescription = "Open ${game.title} options" }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = LauncherIcons.Sliders,
+                                contentDescription = null,
+                                tint = palette.textPrimary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -171,51 +401,273 @@ fun Collection(
 }
 
 @Composable
-private fun HomeScreen(
+private fun SpotlightMeta(game: GameEntry, modifier: Modifier = Modifier) {
+    val palette = LocalDinerPalette.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = game.title,
+            color = palette.textPrimary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.2).sp
+        )
+        if (game.subtitle.isNotEmpty()) {
+            Text(
+                text = game.subtitle,
+                color = palette.textSecondary,
+                fontSize = 13.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            MetaChip(text = game.year)
+            MetaChip(text = formatPlaytimeShort(game.playedMs))
+        }
+    }
+}
+
+@Composable
+private fun InstalledShelf(
     games: List<GameEntry>,
     onPlay: (String) -> Unit,
     onDetails: (String) -> Unit
 ) {
+    val palette = LocalDinerPalette.current
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = palette.bgSurface,
+        border = BorderStroke(1.dp, palette.borderSubtle)
+    ) {
+        Column {
+            games.forEachIndexed { idx, game ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pressScale()
+                        .clickable { onPlay(game.id) }
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "Launch ${game.title}"
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    GameIconTile(game.iconRes, size = 56.dp, corner = 13.dp)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = game.title,
+                            color = palette.textPrimary,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val meta = if (game.subtitle.isNotEmpty()) {
+                            "${game.subtitle} (${game.year})"
+                        } else {
+                            game.year
+                        }
+                        Text(
+                            text = meta,
+                            color = palette.textSecondary,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TabularStyle
+                        )
+                    }
+                    Surface(
+                        onClick = { onDetails(game.id) },
+                        shape = CircleShape,
+                        color = palette.bgSurfaceElevated,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .pressScale()
+                            .semantics { contentDescription = "Open ${game.title} options" }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = LauncherIcons.Sliders,
+                                contentDescription = null,
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                if (idx < games.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        color = palette.borderSubtle
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryScreen(
+    games: List<GameEntry>,
+    onOpenDetails: (String) -> Unit
+) {
+    val palette = LocalDinerPalette.current
     val scroll = rememberScrollState()
-    BoxWithConstraints(Modifier.fillMaxWidth().verticalScroll(scroll)) {
-        val wide = maxWidth >= 640.dp
-        if (wide) {
-            Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                games.chunked(2).forEach { rowGames ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        rowGames.forEach { game ->
+    val playable = remember(games) { games.filter { it.playable } }
+    val upcoming = remember(games) { games.filter { !it.playable } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
+            .padding(horizontal = 20.dp)
+            .padding(top = 16.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Library",
+                color = palette.textPrimary,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.3).sp
+            )
+            MetaChip(text = "${playable.size} of ${games.size} playable")
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SectionHeading("Playable")
+            LibraryIconGrid(games = playable, onSelect = { onOpenDetails(it.id) })
+        }
+
+        if (upcoming.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionHeading("Coming soon")
+                LibraryIconGrid(games = upcoming, onSelect = null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryIconGrid(
+    games: List<GameEntry>,
+    onSelect: ((GameEntry) -> Unit)?
+) {
+    val palette = LocalDinerPalette.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val cols = when {
+            maxWidth >= 720.dp -> 4
+            maxWidth >= 480.dp -> 3
+            else -> 2
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            games.chunked(cols).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    rowItems.forEach { game ->
+                        val clickable = game.playable && onSelect != null
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = palette.bgSurface,
+                            border = BorderStroke(1.dp, palette.borderSubtle),
+                            modifier = Modifier
+                                .weight(1f)
+                                .pressScale(enabled = clickable)
+                                .let { base ->
+                                    if (clickable) {
+                                        base
+                                            .clip(RoundedCornerShape(22.dp))
+                                            .clickable { onSelect?.invoke(game) }
+                                    } else base
+                                }
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = if (game.playable) {
+                                        "${game.title}, playable, tap for options"
+                                    } else {
+                                        "${game.title}, coming soon"
+                                    }
+                                }
+                        ) {
                             Column(
-                                Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                modifier = Modifier
+                                    .padding(12.dp)
+                                    .alpha(if (game.playable) 1f else 0.72f),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                GameBanner(game, onPlay = { onPlay(game.id) })
-                                OutlinedButton(
-                                    onClick = { onDetails(game.id) },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(1.dp, palette.imageOutline, RoundedCornerShape(14.dp))
                                 ) {
-                                    Text("Game details")
+                                    Image(
+                                        painter = painterResource(game.iconRes),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = if (game.subtitle.isNotEmpty() && game.id != "dd1") {
+                                            game.subtitle
+                                        } else {
+                                            game.title
+                                        },
+                                        color = palette.textPrimary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = game.year,
+                                            color = palette.textSecondary,
+                                            fontSize = 12.sp,
+                                            style = TabularStyle
+                                        )
+                                        if (!game.playable) {
+                                            Text(
+                                                text = "Soon",
+                                                color = palette.textSecondary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(palette.bgSurfaceElevated)
+                                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                        if (rowGames.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                    repeat(cols - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
                     }
                 }
-                Spacer(Modifier.height(16.dp))
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                games.forEach { game ->
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        GameBanner(game, onPlay = { onPlay(game.id) })
-                        OutlinedButton(
-                            onClick = { onDetails(game.id) },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        ) {
-                            Text("Game details")
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
             }
         }
     }
@@ -224,165 +676,601 @@ private fun HomeScreen(
 @Composable
 private fun GameDetailsScreen(
     game: GameEntry,
+    onBack: () -> Unit,
     onPlay: () -> Unit,
-    onFill: (Boolean) -> Unit,
-    onExport: () -> Unit
+    onAspectFill: (Boolean) -> Unit,
+    onHideCursor: (Boolean) -> Unit,
+    onDragLift: (Boolean) -> Unit,
+    onExportSave: () -> Unit,
+    onImportSave: () -> Unit,
+    onRequestResetSave: () -> Unit
 ) {
+    val palette = LocalDinerPalette.current
     val scroll = rememberScrollState()
-    BoxWithConstraints(Modifier.fillMaxWidth().verticalScroll(scroll)) {
-        val hero: @Composable () -> Unit = {
-            GameBanner(game, onPlay = onPlay)
-        }
-        val extras: @Composable () -> Unit = {
-            GameSettings(game.fill, onFill, game.saved, onExport)
-            if (game.screenshots.isNotEmpty()) {
-                Screenshots(game.screenshots)
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-        val gaps = Arrangement.spacedBy(16.dp)
-        if (maxWidth >= 640.dp) {
-            Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = gaps) { hero() }
-                Column(Modifier.weight(1f), verticalArrangement = gaps) { extras() }
-            }
-        } else {
-            Column(verticalArrangement = gaps) {
-                hero()
-                extras()
-            }
-        }
-    }
-}
 
-@Composable
-private fun Appearance(theme: String, onTheme: (String) -> Unit) {
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        Text("Appearance", style = MaterialTheme.typography.titleMedium)
-        listOf("System", "Light", "Dark").forEach { choice ->
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                    .selectable(choice == theme, role = Role.RadioButton) { onTheme(choice) },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                RadioButton(choice == theme, onClick = null)
-                Text(if (choice == "System") "Use device theme" else choice, Modifier.padding(start = 16.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun GameSettings(fill: Boolean, onFill: (Boolean) -> Unit, saved: Long, onExport: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp)
-            .toggleable(fill, role = Role.Switch, onValueChange = onFill),
-        verticalAlignment = Alignment.CenterVertically
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(top = 12.dp, bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        Column(Modifier.weight(1f)) {
-            Text("Fill screen", style = MaterialTheme.typography.titleMedium)
-            Text(if (fill) "Full screen" else "Original 4:3", style = MaterialTheme.typography.bodyMedium)
-        }
-        Switch(checked = fill, onCheckedChange = null)
-    }
-    HorizontalDivider()
-    Text("Save data", style = MaterialTheme.typography.titleMedium)
-    if (saved > 0) {
-        Text("Last saved " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(saved)))
-        OutlinedButton(onClick = onExport) { Text("Export save") }
-    } else {
-        Text("No saved profile yet")
-    }
-}
-
-@Composable
-private fun GameBanner(game: GameEntry, onPlay: () -> Unit) {
-    val minutes = game.played / 60000
-    Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(
-                Modifier.weight(1.25f).padding(start = 20.dp, top = 24.dp, bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(48.dp)
             ) {
-                Text(game.title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text(
-                    when {
-                        game.played == 0L -> game.subtitle
-                        minutes == 0L -> "Played under a minute"
-                        else -> "Played ${minutes / 60}h ${minutes % 60}m"
-                    }
+                Icon(
+                    imageVector = Icons.Default.ArrowBack,
+                    contentDescription = "Back",
+                    tint = palette.textPrimary
                 )
-                Button(onClick = onPlay, modifier = Modifier.heightIn(min = 52.dp)) {
-                    Icon(Icons.Default.PlayArrow, null)
-                    Text(if (game.played > 0) "Play again" else "Play", Modifier.padding(start = 6.dp))
-                }
             }
-            Image(
-                painterResource(game.portraitRes),
-                null,
-                Modifier.weight(0.75f).height(230.dp).align(Alignment.Bottom),
-                contentScale = ContentScale.Fit,
-                alignment = Alignment.BottomCenter
+            Text(
+                text = game.title,
+                color = palette.textPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold
             )
         }
-    }
-}
 
-@Composable
-private fun Screenshots(shots: List<Pair<Int, String>>) {
-    var selected by rememberSaveable { mutableIntStateOf(-1) }
-    Text("Screenshots", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        items(shots.size) { index ->
-            val (art, name) = shots[index]
-            Surface(onClick = { selected = index }, shape = RoundedCornerShape(18.dp)) {
-                Image(painterResource(art), name, Modifier.width(224.dp).aspectRatio(4f / 3f))
+        // Compact icon + Launch header (zero screenshots, zero blurb clutter)
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = palette.bgSurface,
+            border = BorderStroke(1.dp, palette.borderSubtle)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GameIconTile(game.iconRes, size = 84.dp, corner = 18.dp)
+                    SpotlightMeta(game, Modifier.weight(1f))
+                }
+                Button(
+                    onClick = onPlay,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accentSolid,
+                        contentColor = palette.onAccent
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .pressScale()
+                ) {
+                    Icon(Icons.Default.PlayArrow, null, Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (game.playedMs > 0L) "Continue" else "Play",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
-    }
-    if (selected in shots.indices) {
-        Dialog(onDismissRequest = { selected = -1 }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Image(painterResource(shots[selected].first), shots[selected].second, Modifier.fillMaxWidth().weight(1f))
-                Button(onClick = { selected = -1 }) { Text("Close") }
-            }
-        }
-    }
-}
 
-@Composable
-private fun Library(games: List<GameEntry>, onOpen: (String) -> Unit) {
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(156.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(vertical = 8.dp)
-    ) {
-        items(games.size) { index ->
-            val game = games[index]
+        // Per-game Display & touch controls (matching FloatingMenuOverlay vocabulary)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Display & touch")
             Surface(
-                onClick = { onOpen(game.id) },
                 shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    DisplayModeRow(aspectFill = game.aspectFill, onChange = onAspectFill)
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Hide mouse cursor",
+                        subtitle = "Hide desktop cursor graphics during touch play",
+                        checked = game.hideCursor,
+                        onCheckedChange = onHideCursor
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Drag lift offset",
+                        subtitle = "Offset dragged customers above your finger",
+                        checked = game.dragLift,
+                        onCheckedChange = onDragLift
+                    )
+                }
+            }
+        }
+
+        // Per-game Save data card
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Save data")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                SaveGameRow(
+                    game = game,
+                    showHeader = false,
+                    onExport = onExportSave,
+                    onImport = onImportSave,
+                    onReset = onRequestResetSave
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(
+    theme: String,
+    versionName: String,
+    defaults: GlobalDefaults,
+    games: List<GameEntry>,
+    totalGamesCount: Int,
+    onTheme: (String) -> Unit,
+    onDefaultAspectFill: (Boolean) -> Unit,
+    onDefaultHideCursor: (Boolean) -> Unit,
+    onDefaultDragLift: (Boolean) -> Unit,
+    onExportSave: (String) -> Unit,
+    onImportSave: (String) -> Unit,
+    onRequestResetSave: (GameEntry) -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    val scroll = rememberScrollState()
+    val totalPlayed = remember(games) { games.sumOf { it.playedMs } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scroll)
+            .padding(horizontal = 20.dp)
+            .padding(top = 16.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp)
+    ) {
+        Text(
+            text = "Settings",
+            color = palette.textPrimary,
+            fontSize = 23.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.3).sp
+        )
+
+        // 1. Appearance
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Appearance")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Theme",
+                        color = palette.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    SegmentedControl(
+                        options = listOf("System", "Light", "Dark"),
+                        selected = theme,
+                        onSelect = onTheme
+                    )
+                }
+            }
+        }
+
+        // 2. Gameplay & touch defaults (applies across all installed games)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Gameplay & touch defaults")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    DisplayModeRow(aspectFill = defaults.aspectFill, onChange = onDefaultAspectFill)
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Hide mouse cursor",
+                        subtitle = "Hide desktop cursor graphics during touch play",
+                        checked = defaults.hideCursor,
+                        onCheckedChange = onDefaultHideCursor
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Drag lift offset",
+                        subtitle = "Offset dragged customers above your finger",
+                        checked = defaults.dragLift,
+                        onCheckedChange = onDefaultDragLift
+                    )
+                }
+            }
+            Text(
+                text = "Changes apply to all games. You can still customize each title individually.",
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+
+        // 3. Saves & backup
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Saves & backup")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
             ) {
                 Column {
-                    Box(Modifier.fillMaxWidth().aspectRatio(4f / 3f), contentAlignment = Alignment.Center) {
-                        Image(painterResource(game.portraitRes), null, contentScale = ContentScale.Fit)
+                    games.forEachIndexed { idx, game ->
+                        SaveGameRow(
+                            game = game,
+                            showHeader = true,
+                            onExport = { onExportSave(game.id) },
+                            onImport = { onImportSave(game.id) },
+                            onReset = { onRequestResetSave(game) }
+                        )
+                        if (idx < games.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                color = palette.borderSubtle
+                            )
+                        }
                     }
-                    Text(game.shortTitle, Modifier.padding(14.dp), style = MaterialTheme.typography.titleMedium)
+                }
+            }
+        }
+
+        // 4. About collection
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("About")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AboutRow("Version", versionName)
+                    HorizontalDivider(color = palette.borderSubtle)
+                    AboutRow("Total playtime", formatPlaytimeShort(totalPlayed))
+                    HorizontalDivider(color = palette.borderSubtle)
+                    AboutRow("Playable titles", "${games.size} of $totalGamesCount")
+                    HorizontalDivider(color = palette.borderSubtle)
+                    AboutRow("Architecture", "arm64-v8a")
                 }
             }
         }
     }
+}
+
+@Composable
+private fun SaveGameRow(
+    game: GameEntry,
+    showHeader: Boolean,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onReset: () -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    val hasSave = game.savedAtMs > 0L
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (showHeader) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GameIconTile(game.iconRes, size = 40.dp, corner = 10.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = game.title,
+                        color = palette.textPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    SaveStatusText(hasSave, game.savedAtMs, game.saveBytes)
+                }
+            }
+        } else {
+            SaveStatusText(hasSave, game.savedAtMs, game.saveBytes)
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (hasSave) {
+                OutlinedButton(
+                    onClick = onExport,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, palette.borderSubtle),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 40.dp).pressScale()
+                ) {
+                    Icon(LauncherIcons.ExportArrow, null, Modifier.size(16.dp), tint = palette.textPrimary)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            OutlinedButton(
+                onClick = onImport,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, palette.borderSubtle),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 40.dp).pressScale()
+            ) {
+                Icon(LauncherIcons.ImportArrow, null, Modifier.size(16.dp), tint = palette.textPrimary)
+                Spacer(Modifier.width(6.dp))
+                Text("Import", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            }
+            Spacer(Modifier.weight(1f))
+            if (hasSave) {
+                Surface(
+                    onClick = onReset,
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.dangerTint,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .pressScale()
+                        .semantics { contentDescription = "Delete ${game.title} save" }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = palette.onDangerTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaveStatusText(hasSave: Boolean, savedAtMs: Long, saveBytes: Long) {
+    val palette = LocalDinerPalette.current
+    val text = if (hasSave) {
+        val dateStr = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+            .format(Date(savedAtMs))
+        val sizeStr = if (saveBytes >= 1024L) {
+            String.format("%.1f KB", saveBytes / 1024.0)
+        } else {
+            "$saveBytes B"
+        }
+        "Saved $dateStr ($sizeStr)"
+    } else {
+        "No saved profile yet"
+    }
+    Text(
+        text = text,
+        color = palette.textSecondary,
+        fontSize = 12.5.sp,
+        style = TabularStyle
+    )
+}
+
+@Composable
+private fun DisplayModeRow(aspectFill: Boolean, onChange: (Boolean) -> Unit) {
+    val palette = LocalDinerPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "Display mode",
+            color = palette.textPrimary,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Medium
+        )
+        SegmentedControl(
+            options = listOf("Fill", "4:3"),
+            selected = if (aspectFill) "Fill" else "4:3",
+            onSelect = { onChange(it == "Fill") }
+        )
+    }
+}
+
+@Composable
+private fun SegmentedControl(
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    val outer = RoundedCornerShape(14.dp)
+    val inner = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(outer)
+            .background(palette.bgSurfaceElevated)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        options.forEach { choice ->
+            val isSelected = choice == selected
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 40.dp)
+                    .clip(inner)
+                    .background(if (isSelected) palette.bgSurface else Color.Transparent)
+                    .then(
+                        if (isSelected) Modifier.border(1.dp, palette.borderSubtle, inner)
+                        else Modifier
+                    )
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(choice) }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = choice,
+                    color = if (isSelected) palette.textPrimary else palette.textSecondary,
+                    fontSize = 13.5.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val palette = LocalDinerPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                color = palette.textPrimary,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = subtitle,
+                color = palette.textSecondary,
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = palette.onAccent,
+                checkedTrackColor = palette.accentSolid,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.bgSurfaceElevated,
+                uncheckedBorderColor = palette.borderSubtle
+            )
+        )
+    }
+}
+
+@Composable
+private fun AboutRow(label: String, value: String) {
+    val palette = LocalDinerPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = label, color = palette.textSecondary, fontSize = 14.sp)
+        Text(
+            text = value,
+            color = palette.textPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            style = TabularStyle
+        )
+    }
+}
+
+@Composable
+private fun SectionHeading(text: String) {
+    val palette = LocalDinerPalette.current
+    Text(
+        text = text,
+        color = palette.textPrimary,
+        fontSize = 15.5.sp,
+        fontWeight = FontWeight.SemiBold
+    )
+}
+
+@Composable
+private fun MetaChip(text: String) {
+    val palette = LocalDinerPalette.current
+    Text(
+        text = text,
+        color = palette.textSecondary,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        style = TabularStyle,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(palette.bgSurfaceElevated)
+            .padding(horizontal = 9.dp, vertical = 4.dp)
+    )
+}
+
+@Composable
+private fun GameIconTile(iconRes: Int, size: Dp, corner: Dp) {
+    val palette = LocalDinerPalette.current
+    val shape = RoundedCornerShape(corner)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .border(1.dp, palette.imageOutline, shape)
+    ) {
+        Image(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+private fun formatPlaytimeShort(playedMs: Long): String {
+    if (playedMs <= 0L) return "Not played"
+    val mins = playedMs / 60000L
+    if (mins == 0L) return "< 1m played"
+    val hrs = mins / 60L
+    val rem = mins % 60L
+    return if (hrs > 0L) "${hrs}h ${rem}m" else "${rem}m played"
 }
 
 @Preview(showBackground = true, widthDp = 390, heightDp = 800)
 @Preview(showBackground = true, widthDp = 800, heightDp = 390)
 @Composable
-private fun HomePreview() {
-    val previewGames = listOf(
-        GameEntry("dd1", "Diner Dash", "Diner Dash", "2004 · 50 levels", R.drawable.dd1_portrait, emptyList(), true, 0L, 0L),
-        GameEntry("dd2", "Diner Dash 2", "Restaurant Rescue", "2006 · 50 levels", R.drawable.dd2_portrait, emptyList(), true, 0L, 0L)
+private fun CollectionPreviewLight() {
+    val sample = listOf(
+        GameEntry("dd1", "Diner Dash", "Original", "2004", R.drawable.ic_game_dd1, true, playedMs = 840000L),
+        GameEntry("dd2", "Diner Dash 2", "Restaurant Rescue", "2006", R.drawable.ic_game_dd2, true),
+        GameEntry("dd3", "Diner Dash 3", "Flo on the Go", "2006", R.drawable.ic_game_dd3, false),
+        GameEntry("dd4", "Diner Dash 4", "Hometown Hero", "2007", R.drawable.ic_game_dd4, false),
+        GameEntry("dd5", "Diner Dash 5", "BOOM!", "2010", R.drawable.ic_game_dd5, false),
+        GameEntry("dd6", "Diner Dash 6", "Flo Through Time", "2011", R.drawable.ic_game_dd6, false)
     )
-    Collection("Light", previewGames, {}, { _, _ -> }, {}, {})
+    Collection(
+        theme = "Light",
+        versionName = "0.1.0",
+        games = sample,
+        featuredId = "dd2",
+        defaults = GlobalDefaults(),
+        onTheme = {},
+        onDefaultAspectFill = {},
+        onDefaultHideCursor = {},
+        onDefaultDragLift = {},
+        onGameAspectFill = { _, _ -> },
+        onGameHideCursor = { _, _ -> },
+        onGameDragLift = { _, _ -> },
+        onExportSave = {},
+        onImportSave = {},
+        onResetSave = {},
+        onPlay = {}
+    )
 }

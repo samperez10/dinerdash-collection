@@ -1,12 +1,14 @@
 package com.dinerdash.collection
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
 import androidx.compose.runtime.*
 import androidx.lifecycle.lifecycleScope
 import com.dinerdash.android.GameActivity
@@ -18,104 +20,138 @@ import kotlinx.coroutines.withContext
 
 class LauncherActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("collection", MODE_PRIVATE) }
-    private val dd1Display by lazy { getSharedPreferences("dinerdash_android_prefs", MODE_PRIVATE) }
-    private val dd2Display by lazy { getSharedPreferences(DD2Activity.PREFS_NAME, MODE_PRIVATE) }
+    private val dd1Prefs by lazy { getSharedPreferences("dinerdash_android_prefs", MODE_PRIVATE) }
+    private val dd2Prefs by lazy { getSharedPreferences(DD2Activity.PREFS_NAME, MODE_PRIVATE) }
 
     private val dd1Save by lazy { File(filesDir, "dinerdash_save/lunchprefs.pref") }
     private val dd2Save by lazy { File(filesDir, "dd2_save/prefs.dat") }
 
-    private var dd1Fill by mutableStateOf(true)
-    private var dd1Played by mutableLongStateOf(0L)
-    private var dd1Saved by mutableLongStateOf(0L)
+    private var themeMode by mutableStateOf("System")
+    private var featuredId by mutableStateOf("dd2")
+    private var defaults by mutableStateOf(GlobalDefaults())
+    private var games by mutableStateOf<List<GameEntry>>(emptyList())
 
-    private var dd2Fill by mutableStateOf(true)
-    private var dd2Played by mutableLongStateOf(0L)
-    private var dd2Saved by mutableLongStateOf(0L)
+    private var pendingSaveGameId = "dd1"
 
-    private var exportTargetGame = "dd1"
-
-    private val export = registerForActivityResult(CreateDocument("application/octet-stream")) { uri ->
+    private val exportLauncher = registerForActivityResult(CreateDocument("application/octet-stream")) { uri ->
         if (uri == null) return@registerForActivityResult
-        val sourceFile = if (exportTargetGame == "dd2") dd2Save else dd1Save
+        val sourceFile = saveFileFor(pendingSaveGameId)
         lifecycleScope.launch {
-            val result = try {
+            val message = try {
+                if (!sourceFile.exists()) throw IOException("Missing save file")
                 withContext(Dispatchers.IO) {
-                    sourceFile.inputStream().use { source ->
+                    sourceFile.inputStream().use { input ->
                         val output = contentResolver.openOutputStream(uri) ?: throw IOException()
-                        output.use { source.copyTo(it) }
+                        output.use { input.copyTo(it) }
                     }
                 }
                 "Save exported"
             } catch (_: IOException) {
-                "Couldn’t export save. Try another folder."
+                "Unable to export save. Choose another folder and try again."
             } catch (_: SecurityException) {
-                "Choose a folder you can write to."
+                "Choose a writable folder and try again."
             }
-            Toast.makeText(this@LauncherActivity, result, Toast.LENGTH_LONG).show()
+            Toast.makeText(this@LauncherActivity, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val importLauncher = registerForActivityResult(OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val targetFile = saveFileFor(pendingSaveGameId)
+        lifecycleScope.launch {
+            val message = try {
+                withContext(Dispatchers.IO) {
+                    targetFile.parentFile?.mkdirs()
+                    val input = contentResolver.openInputStream(uri) ?: throw IOException()
+                    val bytes = input.use { it.readBytes() }
+                    if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) {
+                        throw IOException("Invalid save size")
+                    }
+                    targetFile.writeBytes(bytes)
+                }
+                refreshState()
+                "Save imported"
+            } catch (_: IOException) {
+                "Unable to import save. Select a valid save file."
+            } catch (_: SecurityException) {
+                "Cannot read that file. Choose another location."
+            }
+            Toast.makeText(this@LauncherActivity, message, Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val dd1Shots = listOf(
-            R.drawable.gameplay_order to "Taking orders",
-            R.drawable.gameplay_kitchen to "Serving food",
-            R.drawable.career_map to "Career map"
-        )
-        val dd2Shots = listOf(
-            R.drawable.dd2_story_intro to "Story intro",
-            R.drawable.dd2_dinertown_map to "DinerTown map",
-            R.drawable.dd2_darlas_cafe to "Darla's Cafe"
-        )
+        refreshState()
+
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1"
+        }.getOrDefault("0.1")
+
         setContent {
-            var theme by remember { mutableStateOf(preferences.getString("theme", "System") ?: "System") }
-            val games = listOf(
-                GameEntry(
-                    id = "dd1",
-                    title = "Diner Dash",
-                    shortTitle = "Diner Dash",
-                    subtitle = "2004 · 50 levels",
-                    portraitRes = R.drawable.dd1_portrait,
-                    screenshots = dd1Shots,
-                    fill = dd1Fill,
-                    played = dd1Played,
-                    saved = dd1Saved
-                ),
-                GameEntry(
-                    id = "dd2",
-                    title = "Diner Dash 2",
-                    shortTitle = "Restaurant Rescue",
-                    subtitle = "2006 · 50 levels · 5 restaurants",
-                    portraitRes = R.drawable.dd2_portrait,
-                    screenshots = dd2Shots,
-                    fill = dd2Fill,
-                    played = dd2Played,
-                    saved = dd2Saved
-                )
-            )
             Collection(
-                theme = theme,
+                theme = themeMode,
+                versionName = versionName,
                 games = games,
-                onTheme = {
-                    theme = it
-                    preferences.edit().putString("theme", it).apply()
+                featuredId = featuredId,
+                defaults = defaults,
+                onTheme = { next ->
+                    themeMode = next
+                    preferences.edit().putString("theme", next).apply()
                 },
-                onFill = { gameId, fill ->
-                    if (gameId == "dd2") {
-                        dd2Fill = fill
-                        dd2Display.edit().putBoolean(DD2Activity.KEY_ASPECT_FILL, fill).apply()
-                    } else {
-                        dd1Fill = fill
-                        dd1Display.edit().putBoolean("aspect_fill", fill).apply()
-                    }
+                onDefaultAspectFill = { enabled ->
+                    preferences.edit().putBoolean("default.aspect_fill", enabled).apply()
+                    dd1Prefs.edit().putBoolean("aspect_fill", enabled).apply()
+                    dd2Prefs.edit().putBoolean(DD2Activity.KEY_ASPECT_FILL, enabled).apply()
+                    refreshState()
                 },
-                onExport = { gameId ->
-                    exportTargetGame = gameId
-                    export.launch(if (gameId == "dd2") "prefs.dat" else "lunchprefs.pref")
+                onDefaultHideCursor = { enabled ->
+                    preferences.edit().putBoolean("default.hide_cursor", enabled).apply()
+                    dd1Prefs.edit().putBoolean("hide_cursor", enabled).apply()
+                    dd2Prefs.edit().putBoolean("hide_cursor", enabled).apply()
+                    refreshState()
                 },
-                onPlay = { gameId ->
-                    val target = if (gameId == "dd2") DD2Activity::class.java else GameActivity::class.java
+                onDefaultDragLift = { enabled ->
+                    preferences.edit().putBoolean("default.drag_lift", enabled).apply()
+                    dd1Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    dd2Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    refreshState()
+                },
+                onGameAspectFill = { id, enabled ->
+                    prefsFor(id).edit().putBoolean("aspect_fill", enabled).apply()
+                    refreshState()
+                },
+                onGameHideCursor = { id, enabled ->
+                    prefsFor(id).edit().putBoolean("hide_cursor", enabled).apply()
+                    refreshState()
+                },
+                onGameDragLift = { id, enabled ->
+                    prefsFor(id).edit().putBoolean("drag_lift", enabled).apply()
+                    refreshState()
+                },
+                onExportSave = { id ->
+                    pendingSaveGameId = id
+                    exportLauncher.launch(if (id == "dd2") "prefs.dat" else "lunchprefs.pref")
+                },
+                onImportSave = { id ->
+                    pendingSaveGameId = id
+                    importLauncher.launch(arrayOf("*/*"))
+                },
+                onResetSave = { id ->
+                    val file = saveFileFor(id)
+                    val deleted = !file.exists() || file.delete()
+                    refreshState()
+                    Toast.makeText(
+                        this,
+                        if (deleted) "Save deleted" else "Unable to delete save",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onPlay = { id ->
+                    preferences.edit().putString("last_played", id).apply()
+                    featuredId = id
+                    val target = if (id == "dd2") DD2Activity::class.java else GameActivity::class.java
                     startActivity(Intent(this, target))
                 }
             )
@@ -124,12 +160,88 @@ class LauncherActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        dd1Fill = dd1Display.getBoolean("aspect_fill", true)
-        dd1Played = preferences.getLong("dd1.played", 0L)
-        dd1Saved = dd1Save.lastModified()
+        refreshState()
+    }
 
-        dd2Fill = dd2Display.getBoolean(DD2Activity.KEY_ASPECT_FILL, true)
-        dd2Played = preferences.getLong("dd2.played", 0L)
-        dd2Saved = dd2Save.lastModified()
+    private fun prefsFor(id: String): SharedPreferences =
+        if (id == "dd2") dd2Prefs else dd1Prefs
+
+    private fun saveFileFor(id: String): File =
+        if (id == "dd2") dd2Save else dd1Save
+
+    private fun refreshState() {
+        themeMode = preferences.getString("theme", "System") ?: "System"
+        featuredId = preferences.getString("last_played", null) ?: "dd1"
+        defaults = GlobalDefaults(
+            aspectFill = preferences.getBoolean("default.aspect_fill", dd1Prefs.getBoolean("aspect_fill", true)),
+            hideCursor = preferences.getBoolean("default.hide_cursor", dd1Prefs.getBoolean("hide_cursor", true)),
+            dragLift = preferences.getBoolean("default.drag_lift", dd1Prefs.getBoolean("drag_lift", true))
+        )
+
+        val dd1Exists = dd1Save.exists()
+        val dd2Exists = dd2Save.exists()
+
+        games = listOf(
+            GameEntry(
+                id = "dd1",
+                title = "Diner Dash",
+                subtitle = "",
+                year = "2004",
+                iconRes = R.drawable.ic_game_dd1,
+                playable = true,
+                aspectFill = dd1Prefs.getBoolean("aspect_fill", defaults.aspectFill),
+                hideCursor = dd1Prefs.getBoolean("hide_cursor", defaults.hideCursor),
+                dragLift = dd1Prefs.getBoolean("drag_lift", defaults.dragLift),
+                playedMs = preferences.getLong("dd1.played", 0L),
+                savedAtMs = if (dd1Exists) dd1Save.lastModified() else 0L,
+                saveBytes = if (dd1Exists) dd1Save.length() else 0L
+            ),
+            GameEntry(
+                id = "dd2",
+                title = "Diner Dash 2",
+                subtitle = "Restaurant Rescue",
+                year = "2006",
+                iconRes = R.drawable.ic_game_dd2,
+                playable = true,
+                aspectFill = dd2Prefs.getBoolean(DD2Activity.KEY_ASPECT_FILL, defaults.aspectFill),
+                hideCursor = dd2Prefs.getBoolean("hide_cursor", defaults.hideCursor),
+                dragLift = dd2Prefs.getBoolean("drag_lift", defaults.dragLift),
+                playedMs = preferences.getLong("dd2.played", 0L),
+                savedAtMs = if (dd2Exists) dd2Save.lastModified() else 0L,
+                saveBytes = if (dd2Exists) dd2Save.length() else 0L
+            ),
+            GameEntry(
+                id = "dd3",
+                title = "Diner Dash 3",
+                subtitle = "Flo on the Go",
+                year = "2006",
+                iconRes = R.drawable.ic_game_dd3,
+                playable = false
+            ),
+            GameEntry(
+                id = "dd4",
+                title = "Diner Dash 4",
+                subtitle = "Hometown Hero",
+                year = "2007",
+                iconRes = R.drawable.ic_game_dd4,
+                playable = false
+            ),
+            GameEntry(
+                id = "dd5",
+                title = "Diner Dash 5",
+                subtitle = "BOOM!",
+                year = "2010",
+                iconRes = R.drawable.ic_game_dd5,
+                playable = false
+            ),
+            GameEntry(
+                id = "dd6",
+                title = "Diner Dash 6",
+                subtitle = "Flo Through Time",
+                year = "2011",
+                iconRes = R.drawable.ic_game_dd6,
+                playable = false
+            )
+        )
     }
 }
