@@ -6,10 +6,16 @@
 #define DD2_MSG_CAP 256
 
 #define DD2_MAX_SURFACES 1024
+#define DD2_MAX_TEXTFIELDS 4
+
+typedef struct {
+    int32_t x0, y0, x1, y1;
+} DD2Rect;
+
 typedef struct {
     uint32_t width, height, caps, pixels, refs, attachment;
     uint32_t palette, capacity;
-    bool alpha, indexed, has_private, is_cursor;
+    bool alpha, indexed, has_private, is_cursor, is_textfield;
     uint8_t private_key[16], private_data[20];
 } Surface;
 
@@ -97,6 +103,15 @@ typedef struct DD2Process {
     bool quit_posted;
     bool hide_cursor;
     bool last_asset_is_cursor;
+    bool last_asset_is_textfield;
+    // Per-frame UI state tracking (recorded in display.c, latched on Flip)
+    bool frame_saw_textfield;
+    DD2Rect frame_tf_rects[DD2_MAX_TEXTFIELDS];
+    uint32_t frame_tf_count;
+    bool text_input_active;
+    bool dragging_party;
+    DD2Rect tf_rects[DD2_MAX_TEXTFIELDS];
+    uint32_t tf_count;
     bool audio_enabled;
     void* audio_state;
     uint32_t last_audio_tick_ms;

@@ -22,6 +22,8 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -98,10 +100,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private val uiHandler = Handler(Looper.getMainLooper())
 
     private var gameStarted = false
-    private var imeVisible = false
+    private var textInputActive = false
+    private var imeVisibleFallback = false
     private var draggingParty = false
     private var mainMenuVisible = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var backInvokedCallback: OnBackInvokedCallback? = null
+    private var exitDialog: AlertDialog? = null
     private val vpBuf = IntArray(4)
     private var lastBadgeVp = IntArray(4)
 
@@ -122,8 +127,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     return
                 }
                 val wantIme = (mask and UI_TEXT_INPUT) != 0
-                if (wantIme != imeVisible) {
-                    imeVisible = wantIme
+                if (wantIme != textInputActive) {
+                    textInputActive = wantIme
                     if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
                 }
                 draggingParty = (mask and UI_DRAGGING_PARTY) != 0
@@ -243,6 +248,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         rootFrame.addView(floatingMenu, match)
         setContentView(rootFrame)
         applyImmersiveFullscreen()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback { handleBackPressed() }
+            backInvokedCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            )
+        }
 
         if (!nativeLoaded) {
             AlertDialog.Builder(this)
@@ -372,20 +386,38 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var sessionStart = 0L
 
     override fun onResume() {
+        loadPrefs()
         sessionStart = android.os.SystemClock.elapsedRealtime()
         super.onResume()
         applyImmersiveFullscreen()
-        if (nativeLoaded && gameStarted) nativeSetPaused(false)
+        if (nativeLoaded && gameStarted) {
+            pushSettingsToNative()
+            nativeSetPaused(false)
+        }
         uiHandler.post(pollRunnable)
     }
 
     override fun onPause() {
         uiHandler.removeCallbacks(pollRunnable)
+        if (isImeCurrentlyVisible()) {
+            hideSoftKeyboard()
+        }
         if (nativeLoaded && gameStarted) nativeSetPaused(true)
         val elapsed = android.os.SystemClock.elapsedRealtime() - sessionStart
         val stats = getSharedPreferences("collection", Context.MODE_PRIVATE)
         stats.edit().putLong("dd1.played", stats.getLong("dd1.played", 0L) + elapsed).apply()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(pollRunnable)
+        exitDialog?.dismiss()
+        exitDialog = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backInvokedCallback = null
+        }
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -455,36 +487,66 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         nativeSendKey(keyCode, false, ch)
     }
 
+    private fun isImeCurrentlyVisible(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = window.decorView.rootWindowInsets
+            if (insets != null) return insets.isVisible(WindowInsets.Type.ime())
+        }
+        return imeVisibleFallback
+    }
+
     private fun showSoftKeyboard() {
-        surfaceView.requestFocus()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+        imeVisibleFallback = true
+        surfaceView.post {
+            surfaceView.requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(WindowInsets.Type.ime())
+            }
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun hideSoftKeyboard() {
+        imeVisibleFallback = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.hide(WindowInsets.Type.ime())
+        }
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
         applyImmersiveFullscreen()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (imeVisible) {
-                imeVisible = false
-                hideSoftKeyboard()
-                return true
-            }
-            if (floatingMenu.isExpanded) {
-                floatingMenu.close()
-                return true
-            }
-            AlertDialog.Builder(this)
-                .setTitle("Exit Diner Dash?")
-                .setPositiveButton("Exit") { _, _ -> finish() }
-                .setNegativeButton("Resume", null)
-                .show()
-            return true
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        handleBackPressed()
+    }
+
+    private fun handleBackPressed() {
+        if (floatingMenu.isExpanded) {
+            floatingMenu.close()
+            return
         }
+        if (isImeCurrentlyVisible()) {
+            hideSoftKeyboard()
+            return
+        }
+        if (exitDialog?.isShowing == true) {
+            exitDialog?.dismiss()
+            return
+        }
+        exitDialog = AlertDialog.Builder(this)
+            .setTitle("Exit Diner Dash?")
+            .setPositiveButton("Exit") { _, _ -> finish() }
+            .setNegativeButton("Resume", null)
+            .setOnDismissListener {
+                exitDialog = null
+                applyImmersiveFullscreen()
+            }
+            .show()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (nativeLoaded && gameStarted) {
             if (keyCode == KeyEvent.KEYCODE_DEL) {
                 sendTapKey(KEY_BACKSPACE, 8)

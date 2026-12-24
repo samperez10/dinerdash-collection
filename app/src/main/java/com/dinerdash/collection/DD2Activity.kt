@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -18,10 +19,11 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import com.dinerdash.android.FloatingMenuOverlay
 import com.dinerdash.android.GameSurfaceView
 import java.io.File
-import kotlin.math.hypot
 
 class DD2Activity : Activity(), SurfaceHolder.Callback {
 
@@ -46,13 +48,16 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         private const val GAME_W = 800
         private const val GAME_H = 600
         private const val DRAG_LIFT_STAGE_PX = 28
-        private const val DRAG_SLOP_PX = 18f
         private const val BTN_LEFT = 0
 
         // Win32 virtual key codes expected by PFLib
         private const val VK_BACK = 0x08
         private const val VK_RETURN = 0x0D
-        private const val VK_ESCAPE = 0x1B
+
+        // UI state bitmask matching DD1's GameActivity & dd2_android_jni.cpp
+        private const val UI_TEXT_INPUT = 1 shl 2
+        private const val UI_DRAGGING_PARTY = 1 shl 3
+        private const val UI_QUIT_REQUESTED = 1 shl 5
     }
 
     private external fun nativeStartGame(
@@ -74,7 +79,8 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSendMouseButton(btn: Int, down: Boolean, gx: Int, gy: Int)
     private external fun nativeSendKey(vk: Int, down: Boolean, ch: Int)
     private external fun nativeRequestQuit()
-    private external fun nativePollQuitRequested(): Boolean
+    private external fun nativeGetUiStateMask(): Int
+    private external fun nativeIsPointInTextField(gx: Int, gy: Int): Boolean
     private external fun nativeFrameCount(): Long
 
     private lateinit var rootFrame: FrameLayout
@@ -85,11 +91,12 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
 
     private var gameStarted = false
     private var sessionStartMs = 0L
-    private var imeVisible = false
+    private var textInputActive = false
+    private var imeVisibleFallback = false
+    private var draggingParty = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
-    private var downStageX = 0f
-    private var downStageY = 0f
-    private var isDragging = false
+    private var backInvokedCallback: OnBackInvokedCallback? = null
+    private var exitDialog: AlertDialog? = null
 
     private var aspectFill = true
     private var hideCursor = true
@@ -98,10 +105,17 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (nativeLoaded && gameStarted) {
-                if (nativePollQuitRequested()) {
+                val mask = nativeGetUiStateMask()
+                if ((mask and UI_QUIT_REQUESTED) != 0) {
                     finish()
                     return
                 }
+                val wantIme = (mask and UI_TEXT_INPUT) != 0
+                if (wantIme != textInputActive) {
+                    textInputActive = wantIme
+                    if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
+                }
+                draggingParty = (mask and UI_DRAGGING_PARTY) != 0
                 floatingMenu.updateState(
                     FloatingMenuOverlay.State(
                         aspectFill = aspectFill,
@@ -110,7 +124,7 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
                     )
                 )
             }
-            uiHandler.postDelayed(this, 150L)
+            uiHandler.postDelayed(this, 100L)
         }
     }
 
@@ -158,9 +172,6 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
                     dragLift = enabled
                     savePrefs()
                 }
-                override fun onToggleKeyboard() {
-                    if (imeVisible) hideSoftKeyboard() else showSoftKeyboard()
-                }
                 override fun onMenuDismissed() {
                     applyImmersiveFullscreen()
                 }
@@ -177,6 +188,15 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         setContentView(rootFrame)
         applyImmersiveFullscreen()
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback { handleBackPressed() }
+            backInvokedCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            )
+        }
+
         if (!nativeLoaded) {
             AlertDialog.Builder(this)
                 .setTitle("Diner Dash 2 Launch Error")
@@ -189,9 +209,12 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
-        sessionStartMs = System.currentTimeMillis()
+        loadPrefs()
+        sessionStartMs = SystemClock.elapsedRealtime()
         applyImmersiveFullscreen()
         if (nativeLoaded && gameStarted) {
+            nativeSetAspectFill(aspectFill)
+            nativeSetHideCursor(hideCursor)
             nativeSetPaused(false)
         }
         uiHandler.removeCallbacks(pollRunnable)
@@ -199,10 +222,12 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
-        super.onPause()
         uiHandler.removeCallbacks(pollRunnable)
+        if (isImeCurrentlyVisible()) {
+            hideSoftKeyboard()
+        }
         if (sessionStartMs > 0L) {
-            val elapsed = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(0L)
+            val elapsed = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
             sessionStartMs = 0L
             val stats = getSharedPreferences("collection", Context.MODE_PRIVATE)
             stats.edit().putLong("dd2.played", stats.getLong("dd2.played", 0L) + elapsed).apply()
@@ -210,10 +235,17 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         if (nativeLoaded && gameStarted) {
             nativeSetPaused(true)
         }
+        super.onPause()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(pollRunnable)
+        exitDialog?.dismiss()
+        exitDialog = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            backInvokedCallback = null
+        }
         if (nativeLoaded && gameStarted) {
             nativeRequestQuit()
             gameStarted = false
@@ -226,21 +258,36 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         if (hasFocus) applyImmersiveFullscreen()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (floatingMenu.isExpanded) {
-                floatingMenu.close()
-                return true
-            }
-            if (imeVisible) {
-                hideSoftKeyboard()
-                return true
-            }
-            if (nativeLoaded && gameStarted) {
-                sendTapKey(VK_ESCAPE, 27)
-                return true
-            }
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        handleBackPressed()
+    }
+
+    private fun handleBackPressed() {
+        if (floatingMenu.isExpanded) {
+            floatingMenu.close()
+            return
         }
+        if (isImeCurrentlyVisible()) {
+            hideSoftKeyboard()
+            return
+        }
+        if (exitDialog?.isShowing == true) {
+            exitDialog?.dismiss()
+            return
+        }
+        exitDialog = AlertDialog.Builder(this)
+            .setTitle("Exit Diner Dash 2?")
+            .setPositiveButton("Exit") { _, _ -> finish() }
+            .setNegativeButton("Resume", null)
+            .setOnDismissListener {
+                exitDialog = null
+                applyImmersiveFullscreen()
+            }
+            .show()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (nativeLoaded && gameStarted && event != null) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DEL -> {
@@ -285,55 +332,50 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         nativeSurfaceDestroyed()
     }
 
+    private fun mapToGame(x: Float, y: Float, applyLift: Boolean): Pair<Int, Int>? {
+        val packed = nativeMapTouch(x, y)
+        if (packed < 0) return null
+        val gx = ((packed ushr 16) and 0xFFFF).coerceIn(0, GAME_W - 1)
+        var gy = (packed and 0xFFFF).coerceIn(0, GAME_H - 1)
+        if (applyLift && dragLift && draggingParty) {
+            gy = (gy - DRAG_LIFT_STAGE_PX).coerceIn(0, GAME_H - 1)
+        }
+        return gx to gy
+    }
+
     private fun handleTouch(event: MotionEvent): Boolean {
         if (!nativeLoaded || !gameStarted) return false
+        if (floatingMenu.isExpanded) return true
         floatingMenu.notifyUserActivity()
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activePointerId = event.getPointerId(0)
-                val packed = nativeMapTouch(event.x, event.y)
-                if (packed < 0) {
-                    activePointerId = MotionEvent.INVALID_POINTER_ID
-                    return true
+                val pos = mapToGame(event.x, event.y, applyLift = false) ?: return true
+                val (gx, gy) = pos
+                if (textInputActive && nativeIsPointInTextField(gx, gy)) {
+                    showSoftKeyboard()
                 }
-                val gx = (packed ushr 16) and 0xFFFF
-                val gy = packed and 0xFFFF
-                downStageX = gx.toFloat()
-                downStageY = gy.toFloat()
-                isDragging = false
                 nativeSendMouseMove(gx, gy)
                 nativeSendMouseButton(BTN_LEFT, true, gx, gy)
             }
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(activePointerId)
-                if (idx < 0) return true
-                val packed = nativeMapTouch(event.getX(idx), event.getY(idx))
-                if (packed < 0) return true
-                val rawX = (packed ushr 16) and 0xFFFF
-                val rawY = packed and 0xFFFF
-                if (!isDragging && hypot(rawX - downStageX, rawY - downStageY) >= DRAG_SLOP_PX) {
-                    isDragging = true
-                }
-                val gy = if (isDragging && dragLift) (rawY - DRAG_LIFT_STAGE_PX).coerceAtLeast(0) else rawY
-                nativeSendMouseMove(rawX, gy)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val idx = event.findPointerIndex(activePointerId)
                 if (idx >= 0) {
-                    val packed = nativeMapTouch(event.getX(idx), event.getY(idx))
-                    if (packed >= 0) {
-                        val rawX = (packed ushr 16) and 0xFFFF
-                        val rawY = packed and 0xFFFF
-                        val gy = if (isDragging && dragLift) (rawY - DRAG_LIFT_STAGE_PX).coerceAtLeast(0) else rawY
-                        nativeSendMouseMove(rawX, gy)
-                        nativeSendMouseButton(BTN_LEFT, false, rawX, gy)
-                    } else {
-                        nativeSendMouseButton(BTN_LEFT, false, downStageX.toInt(), downStageY.toInt())
+                    val pos = mapToGame(event.getX(idx), event.getY(idx), applyLift = true)
+                    if (pos != null) {
+                        nativeSendMouseMove(pos.first, pos.second)
                     }
                 }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val idx = event.findPointerIndex(activePointerId).let { if (it >= 0) it else 0 }
+                val pos = mapToGame(event.getX(idx), event.getY(idx), applyLift = true)
+                if (pos != null) {
+                    nativeSendMouseMove(pos.first, pos.second)
+                    nativeSendMouseButton(BTN_LEFT, false, pos.first, pos.second)
+                }
                 activePointerId = MotionEvent.INVALID_POINTER_ID
-                isDragging = false
             }
         }
         return true
@@ -345,15 +387,31 @@ class DD2Activity : Activity(), SurfaceHolder.Callback {
         nativeSendKey(vk, false, ch)
     }
 
+    private fun isImeCurrentlyVisible(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = window.decorView.rootWindowInsets
+            if (insets != null) return insets.isVisible(WindowInsets.Type.ime())
+        }
+        return imeVisibleFallback
+    }
+
     private fun showSoftKeyboard() {
-        imeVisible = true
-        surfaceView.requestFocus()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+        imeVisibleFallback = true
+        surfaceView.post {
+            surfaceView.requestFocus()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(WindowInsets.Type.ime())
+            }
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun hideSoftKeyboard() {
-        imeVisible = false
+        imeVisibleFallback = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.hide(WindowInsets.Type.ime())
+        }
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(surfaceView.windowToken, 0)
         applyImmersiveFullscreen()

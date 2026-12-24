@@ -405,13 +405,30 @@ void dd2_idle(DD2Process* process) {
         if (menu_frames == 124) {
             entername_hash = frame_hash(mem, surface);
             CHECK(entername_hash != menu_hash);
+            CHECK(process->text_input_active);
+            CHECK(process->tf_count >= 1);
+            CHECK(process->tf_rects[0].x1 - process->tf_rects[0].x0 >= 150);
+            CHECK(process->tf_rects[0].y1 - process->tf_rects[0].y0 >= 20);
+            // Type "FLX", Backspace (0x08), then 'O' -> "FLO"
             dd2_post_char(process, 'F');
             dd2_post_char(process, 'L');
+            dd2_post_char(process, 'X');
+            dd2_post_key(process, 0x08, true);
+            dd2_post_char(process, 0x08);
+            dd2_post_key(process, 0x08, false);
             dd2_post_char(process, 'O');
         }
         if (menu_frames == 134) save_audit_frame("07_entername", mem, surface);
-        click_at(process, 300, 395, &menu_frames, 136); // OK -> creates "FLO" & opens comic_1_1
-        if (menu_frames == 150) save_audit_frame("09_comic", mem, surface);
+        if (menu_frames == 136) {
+            // Submit via Enter (0x0D) -> creates "FLO" & opens comic_1_1
+            dd2_post_key(process, 0x0D, true);
+            dd2_post_char(process, 0x0D);
+            dd2_post_key(process, 0x0D, false);
+        }
+        if (menu_frames == 150) {
+            CHECK(!process->text_input_active);
+            save_audit_frame("09_comic", mem, surface);
+        }
         click_at(process, 740, 535, &menu_frames, 152); // Next -> comic_1_2
         if (menu_frames == 166) save_audit_frame("09b_comic2", mem, surface);
         click_at(process, 740, 535, &menu_frames, 168); // Next -> chooserestaurant
@@ -425,11 +442,23 @@ void dd2_idle(DD2Process* process) {
             save_audit_frame("12_gameplay_start", mem, surface);
         }
         // Drag waiting customer group from entrance (75, 455) to the clean table (565, 285)
+        // Verify dragging_party detects cursor/grab.png even with hide_cursor enabled!
+        if (menu_frames == 312) {
+            process->hide_cursor = true;
+            CHECK(!process->dragging_party);
+        }
         if (menu_frames == 314) dd2_post_mouse_move(process, 75, 455);
         if (menu_frames == 316) dd2_post_mouse_button(process, 0, true, 75, 455);
         if (menu_frames == 320) dd2_post_mouse_move(process, 300, 360);
-        if (menu_frames == 324) dd2_post_mouse_move(process, 565, 285);
+        if (menu_frames == 324) {
+            CHECK(process->dragging_party);
+            dd2_post_mouse_move(process, 565, 285);
+        }
         if (menu_frames == 328) dd2_post_mouse_button(process, 0, false, 565, 285);
+        if (menu_frames == 340) {
+            CHECK(!process->dragging_party);
+            process->hide_cursor = false;
+        }
         if (menu_frames == 380) {
             gameplay_action_hash = frame_hash(mem, surface);
             CHECK(gameplay_action_hash != gameplay_start_hash);

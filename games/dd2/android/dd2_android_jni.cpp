@@ -47,6 +47,11 @@ constexpr int kGameW = 800;
 constexpr int kGameH = 600;
 constexpr uint32_t kAudioRate = 44100;
 
+// UI state bitmask constants matching DD1's GameActivity.
+constexpr int kUiTextInput = 1 << 2;
+constexpr int kUiDraggingParty = 1 << 3;
+constexpr int kUiQuitRequested = 1 << 5;
+
 struct InputEv {
     enum class Kind { MouseMove, MouseBtn, Key, SetHideCursor } kind;
     int a = 0, b = 0, c = 0;
@@ -256,11 +261,10 @@ struct GlesPresenter {
     int mapTouch(float sx, float sy) const {
         if (vpW <= 0 || vpH <= 0) return -1;
         // Android touch y=0 is top; GL viewport vpY is bottom-based, both symmetric when centered.
+        // Clamp into [0..799] x [0..599] (matching DD1) so 4:3 edge drags never drop customers.
         float topY = static_cast<float>(surfH - (vpY + vpH));
         float gx = (sx - static_cast<float>(vpX)) * static_cast<float>(kGameW) / static_cast<float>(vpW);
         float gy = (sy - topY) * static_cast<float>(kGameH) / static_cast<float>(vpH);
-        if (gx < 0.0f || gx >= static_cast<float>(kGameW) || gy < 0.0f || gy >= static_cast<float>(kGameH))
-            return -1;
         int ix = std::clamp(static_cast<int>(gx), 0, kGameW - 1);
         int iy = std::clamp(static_cast<int>(gy), 0, kGameH - 1);
         return (ix << 16) | iy;
@@ -284,11 +288,16 @@ struct DD2Bridge {
     std::atomic<bool> paused{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> quitRequested{false};
+    std::atomic<int> uiStateMask{0};
     std::atomic<uint64_t> frames{0};
     std::thread gameThread;
 
     std::deque<InputEv> events;
     std::vector<uint8_t> lastFrame;
+    DD2Rect tfRects[DD2_MAX_TEXTFIELDS]{};
+    uint32_t tfCount = 0;
+    std::chrono::steady_clock::time_point quitPostedAt{};
+    bool quitTimerArmed = false;
     GlesPresenter presenter;
 
     DD2Process* activeProcess = nullptr;
@@ -432,12 +441,18 @@ bool loadImageFromAssets(AAssetManager* mgr, const char* assetPath, uint8_t* dst
 void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
     auto& b = bridge();
 
-    // Check stop/quit requests first.
+    // Check stop/quit requests first. Allow up to 400ms after posting WM_QUIT so
+    // PFLib can finish flushing prefs.dat cleanly before forcing exit_jump.
     if (b.stopRequested.load(std::memory_order_acquire)) {
         if (!process->quit_posted) {
             dd2_post_quit(process, 0);
-        } else if (process->exit_jump) {
-            longjmp(*process->exit_jump, 1);
+            b.quitPostedAt = std::chrono::steady_clock::now();
+            b.quitTimerArmed = true;
+        } else if (process->exit_jump && b.quitTimerArmed) {
+            auto elapsed = std::chrono::steady_clock::now() - b.quitPostedAt;
+            if (elapsed >= std::chrono::milliseconds(400)) {
+                longjmp(*process->exit_jump, 1);
+            }
         }
     }
 
@@ -507,7 +522,10 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
                 break;
             case InputEv::Kind::Key:
                 if (ev.a) dd2_post_key(process, static_cast<uint32_t>(ev.a), ev.down);
-                if (ev.down && ev.c >= 32 && ev.c <= 126) dd2_post_char(process, static_cast<uint32_t>(ev.c));
+                // PFLib's TTextEdit::OnChar handles Backspace (0x08), Tab (0x09),
+                // Enter (0x0D), and printable ASCII (>= 0x20) via WM_CHAR.
+                if (ev.down && (ev.c == 8 || ev.c == 9 || ev.c == 13 || (ev.c >= 32 && ev.c <= 126)))
+                    dd2_post_char(process, static_cast<uint32_t>(ev.c));
                 break;
             case InputEv::Kind::SetHideCursor:
                 process->hide_cursor = ev.down;
@@ -578,6 +596,12 @@ void gameThreadMain() {
 
     b.activeProcess = proc;
     b.lastFrame.clear();
+    b.quitTimerArmed = false;
+    b.uiStateMask.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(b.mu);
+        b.tfCount = 0;
+    }
 
     if (setjmp(b.exitJump) == 0) {
         // Attach PFLib.dll (DLL_PROCESS_ATTACH)
@@ -607,12 +631,14 @@ void gameThreadMain() {
 
     {
         std::lock_guard<std::mutex> lk(b.mu);
+        b.tfCount = 0;
         b.presenter.destroySurface();
         if (b.pendingWindow) {
             ANativeWindow_release(b.pendingWindow);
             b.pendingWindow = nullptr;
         }
     }
+    b.uiStateMask.store(0, std::memory_order_release);
     b.quitRequested.store(true, std::memory_order_release);
     b.running.store(false, std::memory_order_release);
 }
@@ -655,9 +681,17 @@ void dd2_present(DD2Process* process, const Surface* surface) {
 
     const size_t bytes = static_cast<size_t>(kGameW) * static_cast<size_t>(kGameH) * 4u;
     const uint8_t* src = process->cpu.mem + surface->pixels;
+    const int mask =
+        (process->text_input_active ? kUiTextInput : 0) |
+        (process->dragging_party ? kUiDraggingParty : 0);
+    b.uiStateMask.store(mask, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lk(b.mu);
+        b.tfCount = std::min<uint32_t>(process->tf_count, DD2_MAX_TEXTFIELDS);
+        if (b.tfCount > 0) {
+            std::memcpy(b.tfRects, process->tf_rects, b.tfCount * sizeof(DD2Rect));
+        }
         if (b.surfaceDestroyed) {
             b.presenter.destroySurface();
             b.surfaceDestroyed = false;
@@ -817,9 +851,29 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD2Activity_nativeRequestQu
     }
 }
 
-JNIEXPORT jboolean JNICALL Java_com_dinerdash_collection_DD2Activity_nativePollQuitRequested(
+JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD2Activity_nativeGetUiStateMask(
     JNIEnv* /*env*/, jobject /*thiz*/) {
-    return bridge().quitRequested.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
+    auto& b = bridge();
+    int mask = b.uiStateMask.load(std::memory_order_acquire);
+    if (b.quitRequested.load(std::memory_order_acquire)) {
+        mask |= kUiQuitRequested;
+    }
+    return static_cast<jint>(mask);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_dinerdash_collection_DD2Activity_nativeIsPointInTextField(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint gx, jint gy) {
+    auto& b = bridge();
+    std::lock_guard<std::mutex> lk(b.mu);
+    constexpr int kTouchPad = 16;
+    for (uint32_t i = 0; i < b.tfCount; ++i) {
+        const DD2Rect& r = b.tfRects[i];
+        if (gx >= r.x0 - kTouchPad && gx <= r.x1 + kTouchPad &&
+            gy >= r.y0 - kTouchPad && gy <= r.y1 + kTouchPad) {
+            return JNI_TRUE;
+        }
+    }
+    return JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD2Activity_nativeFrameCount(

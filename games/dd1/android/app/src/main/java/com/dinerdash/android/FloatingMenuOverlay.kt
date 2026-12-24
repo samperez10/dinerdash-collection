@@ -45,7 +45,6 @@ class FloatingMenuOverlay(
         val displayMode: Boolean = true,
         val hideCursor: Boolean = true,
         val dragLift: Boolean = true,
-        val keyboardToggle: Boolean = false,
         val cheats: Boolean = false
     ) {
         companion object {
@@ -53,14 +52,12 @@ class FloatingMenuOverlay(
                 displayMode = true,
                 hideCursor = true,
                 dragLift = true,
-                keyboardToggle = false,
                 cheats = true
             )
             val DD2 = Capabilities(
                 displayMode = true,
                 hideCursor = true,
                 dragLift = true,
-                keyboardToggle = true,
                 cheats = false
             )
         }
@@ -72,7 +69,6 @@ class FloatingMenuOverlay(
         fun onUnlockAllLevels() {}
         fun onToggleFreezePatience(enabled: Boolean) {}
         fun onToggleTurboFlo(enabled: Boolean) {}
-        fun onToggleKeyboard() {}
         fun onToggleAspectFill(aspectFill: Boolean)
         fun onToggleHideCursor(hide: Boolean)
         fun onToggleDragLift(enabled: Boolean)
@@ -129,7 +125,6 @@ class FloatingMenuOverlay(
     private var rowDisplayMode: ToggleRow? = null
     private var rowHideCursor: ToggleRow? = null
     private var rowDragLift: ToggleRow? = null
-    private var rowKeyboard: ActionRow? = null
 
     private val idleFadeRunnable = Runnable {
         if (!expanded) {
@@ -240,7 +235,7 @@ class FloatingMenuOverlay(
         list.addView(header)
 
         // Section 1: Display & touch
-        if (capabilities.displayMode || capabilities.hideCursor || capabilities.dragLift || capabilities.keyboardToggle) {
+        if (capabilities.displayMode || capabilities.hideCursor || capabilities.dragLift) {
             list.addView(makeSectionLabel("Display & touch", topPadDp = 2))
             if (capabilities.displayMode) {
                 rowDisplayMode = ToggleRow("Display mode", onLabel = "FILL", offLabel = "4:3") {
@@ -264,12 +259,6 @@ class FloatingMenuOverlay(
                     state = state.copy(dragLift = next)
                     callbacks.onToggleDragLift(next)
                     renderState()
-                }.also { list.addView(it.view, rowLp()) }
-            }
-            if (capabilities.keyboardToggle) {
-                rowKeyboard = ActionRow("Toggle keyboard") {
-                    callbacks.onToggleKeyboard()
-                    close()
                 }.also { list.addView(it.view, rowLp()) }
             }
         }

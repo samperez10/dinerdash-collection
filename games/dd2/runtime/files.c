@@ -253,6 +253,7 @@ static uint32_t open_file(DD2Process* process, const char* name, uint32_t access
                     lower[k] = (char)tolower((unsigned char)(name[k] == '\\' ? '/' : name[k]));
                 lower[n] = '\0';
                 process->last_asset_is_cursor = strstr(lower, "cursor/") != NULL;
+                process->last_asset_is_textfield = strstr(lower, "backgrounds/textfield") != NULL;
             }
             cpu->last_error = 0;
             return FIRST_HANDLE + i;

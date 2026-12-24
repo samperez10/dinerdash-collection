@@ -593,10 +593,33 @@ static void device_method(DD2Process* process, uint32_t method) {
         break;
     case 25: {
         uint32_t ptype = arg(cpu, 1), fvf = arg(cpu, 2), vaddr = arg(cpu, 3), count = arg(cpu, 4);
-        if (process->hide_cursor && process->textures[0] &&
-            lookup(process, process->textures[0])->is_cursor) {
-            finish(cpu, 6, 0);
-            break;
+        Surface* bound_tex = process->textures[0] ? lookup(process, process->textures[0]) : NULL;
+        if (bound_tex) {
+            if (bound_tex->is_textfield) {
+                process->frame_saw_textfield = true;
+                if (fvf == 0x1c4 && count >= 3 && count <= 8 && process->frame_tf_count < DD2_MAX_TEXTFIELDS) {
+                    float fx0 = 1e9f, fy0 = 1e9f, fx1 = -1e9f, fy1 = -1e9f;
+                    for (uint32_t vi = 0; vi < count; vi++) {
+                        float vx = mem_rd_f32(mem, vaddr + vi * sizeof(Vertex));
+                        float vy = mem_rd_f32(mem, vaddr + vi * sizeof(Vertex) + 4);
+                        if (vx < fx0) fx0 = vx;
+                        if (vx > fx1) fx1 = vx;
+                        if (vy < fy0) fy0 = vy;
+                        if (vy > fy1) fy1 = vy;
+                    }
+                    if (fx1 > fx0 && fy1 > fy0) {
+                        DD2Rect* r = &process->frame_tf_rects[process->frame_tf_count++];
+                        r->x0 = (int32_t)fx0;
+                        r->y0 = (int32_t)fy0;
+                        r->x1 = (int32_t)fx1;
+                        r->y1 = (int32_t)fy1;
+                    }
+                }
+            }
+            if (process->hide_cursor && bound_tex->is_cursor) {
+                finish(cpu, 6, 0);
+                break;
+            }
         }
         if (ptype == 2 && fvf == 0x1c4 && !process->textures[0]) {
             draw_lines(process, vaddr, count);
@@ -758,6 +781,8 @@ static void display_method(DD2Process* process, uint32_t method) {
         Surface* created = lookup(process, address);
         created->alpha = (mem_rd32(mem, first + 76) & 1) != 0;
         created->is_cursor = process->last_asset_is_cursor && w <= 64 && h <= 64;
+        created->is_textfield = process->last_asset_is_textfield && !(caps & 0x200) &&
+                                w <= 512 && h <= 512;
         mem_wr32(mem, arg(cpu, 2), address);
         if (caps & 0x200) {
             process->primary = address;
@@ -824,6 +849,8 @@ static void copy_rect(DD2Process* p, Surface* dst, unsigned x, unsigned y, Surfa
     uint8_t* mem = p->cpu.mem;
     if (src->is_cursor && dst->width <= 64 && dst->height <= 64)
         dst->is_cursor = true;
+    if (src->is_textfield && dst->width <= 512 && dst->height <= 512)
+        dst->is_textfield = true;
     if (dst->indexed && !src->indexed)
         recomp_unimplemented(&p->cpu, 0, "quantized blit");
     for (unsigned row = 0; row < height; row++) {
@@ -923,6 +950,19 @@ static void surface_method(DD2Process* process, uint32_t method) {
         surface->pixels = pixels;
         if (arg(cpu, 0) != process->primary)
             recomp_unimplemented(cpu, method, "non-primary flip");
+        process->text_input_active = process->frame_saw_textfield;
+        // dinerdash2.exe CursorManager singleton at 0x0045cbd8: offset +0x28 holds
+        // the active cursor ID (0=arrow, 1=open, 2=grab when holding a customer party).
+        // Gate on left mouse button held because DD2 only resets cursor ID on next MouseMove.
+        uint32_t cursor_mgr = mem_rd32(cpu->mem, 0x0045cbd8u);
+        process->dragging_party = ((process->mouse_buttons & 1u) != 0) &&
+                                  cursor_mgr >= 0x01000000u && cursor_mgr + 0x2cu <= process->heap_next &&
+                                  mem_rd32(cpu->mem, cursor_mgr + 0x28u) == 2u;
+        process->tf_count = process->frame_tf_count;
+        if (process->tf_count > 0)
+            memcpy(process->tf_rects, process->frame_tf_rects, process->tf_count * sizeof(DD2Rect));
+        process->frame_saw_textfield = false;
+        process->frame_tf_count = 0;
         dd2_present(process, surface);
         finish(cpu, 3, 0);
         break;
