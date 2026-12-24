@@ -210,6 +210,53 @@ void dd2_create_display(DD2Process* process) {
     dd2_display_init(process);
 }
 
+static int run_mode = 0; // 0=bindings, 1=boot, 2=display, 3=playtest, 4=audit
+static const char* audit_dir = NULL;
+static unsigned menu_frames = 0;
+static bool menu_ready = false;
+
+static void write_ppm(const char* path, const uint8_t* mem, const Surface* surface) {
+    FILE* out = fopen(path, "wb");
+    CHECK(out);
+    fprintf(out, "P6\n%u %u\n255\n", surface->width, surface->height);
+    for (unsigned i = 0; i < surface->width * surface->height; i++) {
+        uint32_t rgb = mem_rd32(mem, surface->pixels + 4 * i);
+        fputc((rgb >> 16) & 255, out);
+        fputc((rgb >> 8) & 255, out);
+        fputc(rgb & 255, out);
+    }
+    CHECK(!fclose(out));
+}
+
+static void save_audit_frame(const char* name, const uint8_t* mem, const Surface* surface) {
+    if (!audit_dir)
+        return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.ppm", audit_dir, name);
+    write_ppm(path, mem, surface);
+    printf("Captured %s\n", path);
+}
+
+static void click_at(DD2Process* p, int32_t x, int32_t y, unsigned* frame_ref, unsigned at) {
+    if (*frame_ref == at)
+        dd2_post_mouse_move(p, x, y);
+    else if (*frame_ref == at + 2)
+        dd2_post_mouse_button(p, 0, true, x, y);
+    else if (*frame_ref == at + 4)
+        dd2_post_mouse_button(p, 0, false, x, y);
+}
+
+static uint64_t frame_hash(const uint8_t* mem, const Surface* s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned i = 0; i < s->width * s->height; i += 7) {
+        h ^= mem_rd32(mem, s->pixels + i * 4) & 0xffffffu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t menu_hash = 0;
+
 void dd2_present(DD2Process* process, const Surface* surface) {
     static bool first_seen;
     // Skip the publisher splash. The next visible frame is the loading panel.
@@ -240,35 +287,149 @@ void dd2_present(DD2Process* process, const Surface* surface) {
     }
     if (!changed)
         return;
-    // The light loading panel covers the customers until the menu is ready.
-    if (first_seen && panel >= 50000)
+    if (!first_seen) {
+        printf("Presented 800x600 with %u pixels different from the corner after reading %llu bytes.\n",
+               changed, (unsigned long long)process->asset_bytes);
+        CHECK(changed > 400000 && right_edge > 40000);
+        CHECK(menu > 3000 && loading > 1000 && panel > 75000);
+        const char* capture = getenv("DD2_CAPTURE");
+        if (capture)
+            write_ppm(capture, mem, surface);
+        save_audit_frame("01_loading", mem, surface);
+        first_seen = true;
         return;
-    printf("Presented 800x600 with %u pixels different from the corner after reading %llu bytes.\n",
-           changed, (unsigned long long)process->asset_bytes);
-    CHECK(changed > 400000 && right_edge > 40000);
-    CHECK(menu > 3000);
-    if (!first_seen)
-        CHECK(loading > 1000 && panel > 75000);
-    else
+    }
+    // Wait until the light loading panel disappears.
+    if (!menu_ready) {
+        if (panel >= 50000)
+            return;
+        printf("Presented 800x600 with %u pixels different from the corner after reading %llu bytes.\n",
+               changed, (unsigned long long)process->asset_bytes);
+        CHECK(changed > 400000 && right_edge > 40000 && menu > 3000);
         CHECK(process->palette_count && !process->cpu.jumps);
-    const char* capture = getenv(first_seen ? "DD2_MENU_CAPTURE" : "DD2_CAPTURE");
-    if (capture) {
-        FILE* out = fopen(capture, "wb");
-        CHECK(out);
-        fprintf(out, "P6\n800 600\n255\n");
-        for (unsigned i = 0; i < 800 * 600; i++) {
-            uint32_t rgb = mem_rd32(mem, surface->pixels + 4 * i);
-            fputc((rgb >> 16) & 255, out);
-            fputc((rgb >> 8) & 255, out);
-            fputc(rgb & 255, out);
+        const char* capture = getenv("DD2_MENU_CAPTURE");
+        if (capture)
+            write_ppm(capture, mem, surface);
+        save_audit_frame("02_mainmenu", mem, surface);
+        menu_ready = true;
+        menu_hash = frame_hash(mem, surface);
+        if (run_mode == 2) {
+            puts("DD2 presented the main menu after loading customer assets.");
+            longjmp(display_reached, 1);
         }
-        CHECK(!fclose(out));
+        return;
     }
-    if (first_seen) {
-        puts("DD2 presented the main menu after loading customer assets.");
-        longjmp(display_reached, 1);
+}
+
+void dd2_idle(DD2Process* process) {
+    if (!menu_ready || (run_mode != 3 && run_mode != 4))
+        return;
+    // Advance simulated game clock ~33ms per idle pump so animations & customers progress quickly.
+    process->time_offset_ms += 33;
+    menu_frames++;
+    const Surface* surface = dd2_primary_surface(process);
+    const uint8_t* mem = process->cpu.mem;
+    if (!surface)
+        return;
+
+    if (run_mode == 3) {
+        // Audit Pass 1: Options -> Credits -> Help -> High Scores -> Story Mode -> Enter Name "FLO"
+        // -> Comic 1 -> Comic 2 -> Restaurant Map -> Level Intro -> Level 1 Gameplay -> Pause.
+        static uint64_t entername_hash = 0, gameplay_start_hash = 0, gameplay_action_hash = 0;
+        click_at(process, 245, 395, &menu_frames, 4);   // Options
+        if (menu_frames == 16) save_audit_frame("03_options", mem, surface);
+        click_at(process, 300, 445, &menu_frames, 18);  // Credits
+        if (menu_frames == 30) save_audit_frame("04_credits", mem, surface);
+        click_at(process, 400, 525, &menu_frames, 32);  // Back from Credits
+        click_at(process, 480, 445, &menu_frames, 42);  // OK from Options (saves volumes)
+
+        click_at(process, 125, 430, &menu_frames, 52);  // How To Play
+        if (menu_frames == 64) save_audit_frame("05_help", mem, surface);
+        click_at(process, 700, 550, &menu_frames, 66);  // Help page 2 arrow
+        if (menu_frames == 76) save_audit_frame("05b_help2", mem, surface);
+        click_at(process, 400, 550, &menu_frames, 78);  // Back from Help
+
+        click_at(process, 135, 470, &menu_frames, 88);  // High Scores
+        if (menu_frames == 100) save_audit_frame("06_hiscore", mem, surface);
+        click_at(process, 585, 525, &menu_frames, 102); // Back from High Scores
+
+        click_at(process, 155, 305, &menu_frames, 112); // Story Mode
+        if (menu_frames == 124) {
+            entername_hash = frame_hash(mem, surface);
+            CHECK(entername_hash != menu_hash);
+            dd2_post_char(process, 'F');
+            dd2_post_char(process, 'L');
+            dd2_post_char(process, 'O');
+        }
+        if (menu_frames == 134) save_audit_frame("07_entername", mem, surface);
+        click_at(process, 300, 395, &menu_frames, 136); // OK -> creates "FLO" & opens comic_1_1
+        if (menu_frames == 150) save_audit_frame("09_comic", mem, surface);
+        click_at(process, 740, 535, &menu_frames, 152); // Next -> comic_1_2
+        if (menu_frames == 166) save_audit_frame("09b_comic2", mem, surface);
+        click_at(process, 740, 535, &menu_frames, 168); // Next -> chooserestaurant
+        if (menu_frames == 184) save_audit_frame("10_chooserestaurant", mem, surface);
+        click_at(process, 400, 570, &menu_frames, 186); // Play -> game.lua + levelintro.lua
+        if (menu_frames == 235) save_audit_frame("11_levelintro", mem, surface);
+        click_at(process, 400, 515, &menu_frames, 238); // Click Let's Play
+        if (menu_frames == 310) {
+            gameplay_start_hash = frame_hash(mem, surface);
+            CHECK(gameplay_start_hash != entername_hash);
+            save_audit_frame("12_gameplay_start", mem, surface);
+        }
+        // Drag waiting customer group from entrance (75, 455) to the clean table (565, 285)
+        if (menu_frames == 314) dd2_post_mouse_move(process, 75, 455);
+        if (menu_frames == 316) dd2_post_mouse_button(process, 0, true, 75, 455);
+        if (menu_frames == 320) dd2_post_mouse_move(process, 300, 360);
+        if (menu_frames == 324) dd2_post_mouse_move(process, 565, 285);
+        if (menu_frames == 328) dd2_post_mouse_button(process, 0, false, 565, 285);
+        if (menu_frames == 380) {
+            gameplay_action_hash = frame_hash(mem, surface);
+            CHECK(gameplay_action_hash != gameplay_start_hash);
+            save_audit_frame("13_gameplay_action", mem, surface);
+        }
+        click_at(process, 715, 570, &menu_frames, 384); // Pause button
+        if (menu_frames == 400) {
+            CHECK(frame_hash(mem, surface) != gameplay_action_hash);
+            save_audit_frame("14_pause", mem, surface);
+            puts("DD2 audit pass 1 completed.");
+            longjmp(display_reached, 1);
+        }
+    } else if (run_mode == 4) {
+        // Audit Pass 2 (with persisted save from Pass 1):
+        static uint64_t saved_menu_hash = 0, endless_map_hash = 0;
+        if (menu_frames == 8) {
+            saved_menu_hash = frame_hash(mem, surface);
+            save_audit_frame("02b_mainmenu_saved", mem, surface);
+        }
+        click_at(process, 470, 540, &menu_frames, 10);  // Change Player
+        if (menu_frames == 24) {
+            CHECK(frame_hash(mem, surface) != saved_menu_hash);
+            save_audit_frame("08_chooseplayer", mem, surface);
+        }
+        click_at(process, 495, 505, &menu_frames, 26);  // OK on Choose Player
+
+        click_at(process, 170, 345, &menu_frames, 40);  // Endless Shift
+        if (menu_frames == 54) {
+            endless_map_hash = frame_hash(mem, surface);
+            CHECK(endless_map_hash != saved_menu_hash);
+            save_audit_frame("15a_endless_map", mem, surface);
+        }
+        click_at(process, 190, 250, &menu_frames, 56);  // Darla's Cafe -> Choose Difficulty
+        if (menu_frames == 70) {
+            CHECK(frame_hash(mem, surface) != endless_map_hash);
+            save_audit_frame("15_endless", mem, surface);
+        }
+        click_at(process, 400, 515, &menu_frames, 72);  // Back from Choose Difficulty
+        click_at(process, 715, 30, &menu_frames, 86);   // Back from Restaurant Map
+
+        click_at(process, 225, 535, &menu_frames, 100); // Quit
+        if (menu_frames == 116) {
+            CHECK(frame_hash(mem, surface) != saved_menu_hash);
+            save_audit_frame("16_quit_confirm", mem, surface);
+            puts("DD2 audit pass 2 completed.");
+            longjmp(display_reached, 1);
+        }
     }
-    first_seen = true;
 }
 
 static void boot(DD2Process* process, const char* folder) {
@@ -280,14 +441,13 @@ static void boot(DD2Process* process, const char* folder) {
         recomp_dispatch(&process->cpu, DD2_EXE_ENTRY);
         CHECK(0 && "EXE returned before graphics initialization");
     }
-    for (int i = 0; i < DD2_MAX_FILES; ++i)
-        if (process->files[i])
-            fclose(process->files[i]);
+    dd2_files_close_all(process);
     free(assets);
 }
 
 int main(int argc, char** argv) {
     DD2Process process = {.heap_next = 0x01000000,
+                          .sleep_ms_cap = UINT32_MAX,
                           .cpu = {.mxcsr = 0x1f80, .esp = 0x100000, .fpu_cw = 0x037f, .fpu_tags = 0xffff}};
     CpuContext* cpu = &process.cpu;
     cpu->mem = calloc(DD2_DLL_IMAGE_BASE + DD2_DLL_IMAGE_SIZE, 1);
@@ -311,11 +471,43 @@ int main(int argc, char** argv) {
     recomp_dispatch(cpu, DD2_DLL_ENTRY);
     CHECK(cpu->eax && cpu->esp == 0x100000);
     puts("PFLib process attach passed.");
-    process.test_graphics = argc == 3 && !strcmp(argv[1], "--display");
-    if (process.test_graphics || (argc == 3 && !strcmp(argv[1], "--boot")))
+    if (argc == 3 && !strcmp(argv[1], "--boot")) {
+        run_mode = 1;
         boot(&process, argv[2]);
-    else
+    } else if (argc == 3 && !strcmp(argv[1], "--display")) {
+        run_mode = 2;
+        process.test_graphics = true;
+        boot(&process, argv[2]);
+    } else if ((argc == 4 || argc == 5) && (!strcmp(argv[1], "--playtest") || !strcmp(argv[1], "--audit1"))) {
+        run_mode = 3;
+        process.test_graphics = true;
+        process.save_dir = argv[3];
+        if (argc == 5)
+            audit_dir = argv[4];
+        char prefs[1024];
+        snprintf(prefs, sizeof(prefs), "%s/prefs.dat", argv[3]);
+        remove(prefs);
+        boot(&process, argv[2]);
+        FILE* pf = fopen(prefs, "rb");
+        CHECK(pf);
+        CHECK(fseek(pf, 0, SEEK_END) == 0 && ftell(pf) > 400);
+        CHECK(fclose(pf) == 0);
+    } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--audit2")) {
+        run_mode = 4;
+        process.test_graphics = true;
+        process.save_dir = argv[3];
+        if (argc == 5)
+            audit_dir = argv[4];
+        boot(&process, argv[2]);
+        char prefs[1024];
+        snprintf(prefs, sizeof(prefs), "%s/prefs.dat", argv[3]);
+        FILE* pf = fopen(prefs, "rb");
+        CHECK(pf);
+        CHECK(fseek(pf, 0, SEEK_END) == 0 && ftell(pf) > 400);
+        CHECK(fclose(pf) == 0);
+    } else {
         CHECK(argc == 1);
+    }
     test_heap(cpu);
     free(cpu->mem);
     puts("DD2 module and instruction checks passed.");

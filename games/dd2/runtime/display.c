@@ -115,6 +115,12 @@ static Surface* lookup(DD2Process* process, uint32_t address) {
     return &process->surfaces[offset / 4];
 }
 
+const Surface* dd2_primary_surface(DD2Process* process) {
+    if (!process->primary)
+        return NULL;
+    return lookup(process, process->primary);
+}
+
 static uint32_t callback(CpuContext* cpu, uint32_t address, unsigned count, const uint32_t* args) {
     CpuContext saved = *cpu;
     while (count)
@@ -195,20 +201,52 @@ static void d3d_method(DD2Process* process, uint32_t method) {
     }
 }
 
-static uint32_t blend(uint32_t src, uint32_t dst, bool enabled) {
+static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, bool enabled, uint32_t dest_blend) {
     if (!enabled)
         return src;
-    uint32_t alpha = src >> 24, out = 0;
-    for (int shift = 0; shift < 32; shift += 8) {
-        uint32_t a = (src >> shift) & 255, b = (dst >> shift) & 255;
-        out |= ((a * alpha + b * (255 - alpha) + 127) / 255) << shift;
+    uint32_t a = src >> 24;
+    if (a == 0)
+        return dst;
+    if (dest_blend == 2u) {
+        // D3DBLEND_ONE (additive glow/sparkles): dst + src * src_alpha
+        uint32_t r = ((dst >> 16) & 255u) + ((((src >> 16) & 255u) * a + 127u) / 255u);
+        uint32_t g = ((dst >> 8) & 255u) + ((((src >> 8) & 255u) * a + 127u) / 255u);
+        uint32_t b = (dst & 255u) + (((src & 255u) * a + 127u) / 255u);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        return 0xff000000u | (r << 16) | (g << 8) | b;
     }
-    return out;
+    if (a == 255u)
+        return src;
+    uint32_t ia = 255u - a;
+    uint32_t rb = (src & 0x00ff00ffu) * a + (dst & 0x00ff00ffu) * ia + 0x00800080u;
+    rb = (rb + ((rb >> 8) & 0x00ff00ffu)) >> 8;
+    uint32_t g = (src & 0x0000ff00u) * a + (dst & 0x0000ff00u) * ia + 0x00008000u;
+    g = (g + (g >> 8)) >> 8;
+    uint32_t oa = (a * a + (dst >> 24) * ia + 127u) / 255u;
+    return (oa << 24) | (rb & 0x00ff00ffu) | (g & 0x0000ff00u);
+}
+
+static inline uint32_t modulate_pixel(uint32_t sample, uint32_t diffuse) {
+    if (diffuse == 0xffffffffu)
+        return sample;
+    uint32_t a = ((sample >> 24) * (diffuse >> 24) + 128u);
+    a = (a + (a >> 8)) >> 8;
+    uint32_t r = (((sample >> 16) & 255u) * ((diffuse >> 16) & 255u) + 128u);
+    r = (r + (r >> 8)) >> 8;
+    uint32_t g = (((sample >> 8) & 255u) * ((diffuse >> 8) & 255u) + 128u);
+    g = (g + (g >> 8)) >> 8;
+    uint32_t b = ((sample & 255u) * (diffuse & 255u) + 128u);
+    b = (b + (b >> 8)) >> 8;
+    return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
 static void draw_lines(DD2Process* process, uint32_t address, uint32_t count) {
     uint8_t* mem = process->cpu.mem;
     Surface* surface = lookup(process, process->render_target);
+    bool blend_on = process->render_state[27] != 0;
+    uint32_t dest_blend = process->render_state[20];
     for (uint32_t i = 0; i + 1 < count; i += 2, address += 64) {
         int x = (int)roundf(mem_rd_f32(mem, address));
         int y = (int)roundf(mem_rd_f32(mem, address + 4));
@@ -217,12 +255,12 @@ static void draw_lines(DD2Process* process, uint32_t address, uint32_t count) {
         uint32_t color = mem_rd32(mem, address + 16);
         int n = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
         for (int step = 0; step < n; step++) {
-            uint32_t px = x + (int)round((double)dx * step / n);
-            uint32_t py = y + (int)round((double)dy * step / n);
+            uint32_t px = (uint32_t)(x + (int)round((double)dx * step / n));
+            uint32_t py = (uint32_t)(y + (int)round((double)dy * step / n));
             if (px >= surface->width || py >= surface->height)
                 continue;
             uint32_t dst = surface->pixels + 4 * (px + py * surface->width);
-            mem_wr32(mem, dst, blend(color, mem_rd32(mem, dst), process->render_state[27]));
+            mem_wr32(mem, dst, blend_pixel(color, mem_rd32(mem, dst), blend_on, dest_blend));
         }
     }
 }
@@ -233,19 +271,152 @@ typedef struct {
     float u, v;
 } Vertex;
 
-static float edge(Vertex a, Vertex b, float x, float y) {
-    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+static inline float edge(Vertex a, Vertex b, float x, float y) {
+    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.y + a.y - a.y);
 }
 
-static bool inside(float e, Vertex a, Vertex b) {
+static inline bool inside(float e, Vertex a, Vertex b) {
     return e > 0 || (e == 0 && (a.y > b.y || (a.y == b.y && a.x < b.x)));
+}
+
+// Fast path for axis-aligned quads (95%+ of 2D sprites/UI/backgrounds).
+static bool draw_quad_fast(DD2Process* p, const Vertex v[4]) {
+    uint32_t diff = v[0].diffuse;
+    if (v[1].diffuse != diff || v[2].diffuse != diff || v[3].diffuse != diff)
+        return false;
+    float x0 = fminf(fminf(v[0].x, v[1].x), fminf(v[2].x, v[3].x));
+    float x1 = fmaxf(fmaxf(v[0].x, v[1].x), fmaxf(v[2].x, v[3].x));
+    float y0 = fminf(fminf(v[0].y, v[1].y), fminf(v[2].y, v[3].y));
+    float y1 = fmaxf(fmaxf(v[0].y, v[1].y), fmaxf(v[2].y, v[3].y));
+    if (x1 <= x0 || y1 <= y0)
+        return true;
+
+    const float eps = 1e-3f;
+    float u_left = 0, u_right = 0, v_top = 0, v_bot = 0;
+    bool has_ul = false, has_ur = false, has_vt = false, has_vb = false;
+    for (int i = 0; i < 4; i++) {
+        bool at_l = fabsf(v[i].x - x0) <= eps;
+        bool at_r = fabsf(v[i].x - x1) <= eps;
+        bool at_t = fabsf(v[i].y - y0) <= eps;
+        bool at_b = fabsf(v[i].y - y1) <= eps;
+        if ((!at_l && !at_r) || (!at_t && !at_b))
+            return false;
+        if (at_l) {
+            if (has_ul && fabsf(v[i].u - u_left) > eps) return false;
+            u_left = v[i].u; has_ul = true;
+        } else {
+            if (has_ur && fabsf(v[i].u - u_right) > eps) return false;
+            u_right = v[i].u; has_ur = true;
+        }
+        if (at_t) {
+            if (has_vt && fabsf(v[i].v - v_top) > eps) return false;
+            v_top = v[i].v; has_vt = true;
+        } else {
+            if (has_vb && fabsf(v[i].v - v_bot) > eps) return false;
+            v_bot = v[i].v; has_vb = true;
+        }
+    }
+    if (!has_ul || !has_ur || !has_vt || !has_vb)
+        return false;
+
+    Surface* dst = lookup(p, p->render_target);
+    Surface* tex = p->textures[0] ? lookup(p, p->textures[0]) : NULL;
+    uint8_t* mem = p->cpu.mem;
+    bool blend_on = p->render_state[27] != 0;
+    uint32_t dest_blend = p->render_state[20];
+    if (blend_on && (diff >> 24) == 0)
+        return true;
+
+    int ix0 = (int)ceilf(x0);
+    int iy0 = (int)ceilf(y0);
+    int ix1 = (int)ceilf(x1) - 1;
+    int iy1 = (int)ceilf(y1) - 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 >= (int)dst->width) ix1 = (int)dst->width - 1;
+    if (iy1 >= (int)dst->height) iy1 = (int)dst->height - 1;
+    if (ix0 > ix1 || iy0 > iy1)
+        return true;
+
+    uint32_t* dst_base = (uint32_t*)(mem + dst->pixels);
+    if (!tex) {
+        for (int y = iy0; y <= iy1; y++) {
+            uint32_t* row = dst_base + (size_t)y * dst->width;
+            for (int x = ix0; x <= ix1; x++)
+                row[x] = blend_pixel(diff, row[x], blend_on, dest_blend);
+        }
+        return true;
+    }
+
+    const uint32_t* tex_base = (const uint32_t*)(mem + tex->pixels);
+    uint32_t tw = tex->width, th = tex->height;
+    float inv_w = 1.0f / (x1 - x0);
+    float inv_h = 1.0f / (y1 - y0);
+    float du = (u_right - u_left) * inv_w * (float)tw;
+    float dv = (v_bot - v_top) * inv_h * (float)th;
+    float u_start = (u_left + ((float)ix0 - x0) * (u_right - u_left) * inv_w) * (float)tw;
+    float v_cur = (v_top + ((float)iy0 - y0) * (v_bot - v_top) * inv_h) * (float)th;
+    uint32_t opaque_mask = tex->alpha ? 0u : 0xff000000u;
+
+    // 1:1 unscaled integer blit fast path (very common for UI & backgrounds)
+    if (fabsf(du - 1.0f) < 1e-3f && fabsf(dv - 1.0f) < 1e-3f && diff == 0xffffffffu &&
+        u_start >= 0.0f && u_start + (float)(ix1 - ix0) < (float)tw &&
+        v_cur >= 0.0f && v_cur + (float)(iy1 - iy0) < (float)th) {
+        int tx0 = (int)u_start;
+        int ty0 = (int)v_cur;
+        int span = ix1 - ix0 + 1;
+        for (int y = iy0; y <= iy1; y++) {
+            uint32_t* drow = dst_base + (size_t)y * dst->width + ix0;
+            const uint32_t* srow = tex_base + (size_t)(ty0 + (y - iy0)) * tw + tx0;
+            if (!blend_on || (!tex->alpha && dest_blend != 2u)) {
+                if (!tex->alpha) {
+                    for (int i = 0; i < span; i++)
+                        drow[i] = srow[i] | 0xff000000u;
+                } else {
+                    memcpy(drow, srow, (size_t)span * 4u);
+                }
+            } else {
+                for (int i = 0; i < span; i++) {
+                    uint32_t s = srow[i] | opaque_mask;
+                    if (s >> 24)
+                        drow[i] = blend_pixel(s, drow[i], true, dest_blend);
+                }
+            }
+        }
+        return true;
+    }
+
+    int32_t du_fp = (int32_t)(du * 65536.0f);
+    int32_t u0_fp = (int32_t)(u_start * 65536.0f);
+    int max_tx = (int)tw - 1;
+    int max_ty = (int)th - 1;
+    for (int y = iy0; y <= iy1; y++, v_cur += dv) {
+        int ty = (int)v_cur;
+        if (ty < 0) ty = 0;
+        else if (ty > max_ty) ty = max_ty;
+        const uint32_t* srow = tex_base + (size_t)ty * tw;
+        uint32_t* drow = dst_base + (size_t)y * dst->width;
+        int32_t u_fp = u0_fp;
+        for (int x = ix0; x <= ix1; x++, u_fp += du_fp) {
+            int tx = u_fp >> 16;
+            if (tx < 0) tx = 0;
+            else if (tx > max_tx) tx = max_tx;
+            uint32_t sample = srow[tx] | opaque_mask;
+            uint32_t src = modulate_pixel(sample, diff);
+            if (!blend_on)
+                drow[x] = src;
+            else if (src >> 24)
+                drow[x] = blend_pixel(src, drow[x], true, dest_blend);
+        }
+    }
+    return true;
 }
 
 static void triangle(DD2Process* p, Vertex a, Vertex b, Vertex c) {
     Surface* dst = lookup(p, p->render_target);
     Surface* tex = p->textures[0] ? lookup(p, p->textures[0]) : NULL;
     uint8_t* mem = p->cpu.mem;
-    float area = edge(a, b, c.x, c.y);
+    float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     if (!area)
         return;
     if (area < 0) {
@@ -254,36 +425,67 @@ static void triangle(DD2Process* p, Vertex a, Vertex b, Vertex c) {
         b = t;
         area = -area;
     }
-    int x0 = ceilf(fmaxf(0, fminf(a.x, fminf(b.x, c.x))));
-    int y0 = ceilf(fmaxf(0, fminf(a.y, fminf(b.y, c.y))));
-    int x1 = floorf(fminf(dst->width - 1, fmaxf(a.x, fmaxf(b.x, c.x))));
-    int y1 = floorf(fminf(dst->height - 1, fmaxf(a.y, fmaxf(b.y, c.y))));
-    for (int y = y0; y <= y1; y++)
-        for (int x = x0; x <= x1; x++) {
-            float wa = edge(b, c, x, y), wb = edge(c, a, x, y), wc = edge(a, b, x, y);
-            if (!inside(wa, b, c) || !inside(wb, c, a) || !inside(wc, a, b))
+    int x0 = (int)ceilf(fmaxf(0, fminf(a.x, fminf(b.x, c.x))));
+    int y0 = (int)ceilf(fmaxf(0, fminf(a.y, fminf(b.y, c.y))));
+    int x1 = (int)floorf(fminf((float)(dst->width - 1), fmaxf(a.x, fmaxf(b.x, c.x))));
+    int y1 = (int)floorf(fminf((float)(dst->height - 1), fmaxf(a.y, fmaxf(b.y, c.y))));
+    if (x0 > x1 || y0 > y1)
+        return;
+
+    float inv_area = 1.0f / area;
+    bool blend_on = p->render_state[27] != 0;
+    uint32_t dest_blend = p->render_state[20];
+    bool uniform_diff = (a.diffuse == b.diffuse && b.diffuse == c.diffuse);
+    uint32_t opaque_mask = (tex && !tex->alpha) ? 0xff000000u : 0u;
+    const uint32_t* tex_base = tex ? (const uint32_t*)(mem + tex->pixels) : NULL;
+    uint32_t* dst_base = (uint32_t*)(mem + dst->pixels);
+
+    float dx_bc = c.x - b.x, dy_bc = c.y - b.y;
+    float dx_ca = a.x - c.x, dy_ca = a.y - c.y;
+    float dx_ab = b.x - a.x, dy_ab = b.y - a.y;
+    bool tl_bc = b.y > c.y || (b.y == c.y && b.x < c.x);
+    bool tl_ca = c.y > a.y || (c.y == a.y && c.x < a.x);
+    bool tl_ab = a.y > b.y || (a.y == b.y && a.x < b.x);
+
+    for (int y = y0; y <= y1; y++) {
+        float fy = (float)y;
+        float wa = dx_bc * (fy - b.y) - dy_bc * ((float)x0 - b.x);
+        float wb = dx_ca * (fy - c.y) - dy_ca * ((float)x0 - c.x);
+        float wc = dx_ab * (fy - a.y) - dy_ab * ((float)x0 - a.x);
+        uint32_t* drow = dst_base + (size_t)y * dst->width;
+        for (int x = x0; x <= x1; x++, wa -= dy_bc, wb -= dy_ca, wc -= dy_ab) {
+            if ((wa < 0 || (wa == 0 && !tl_bc)) || (wb < 0 || (wb == 0 && !tl_ca)) ||
+                (wc < 0 || (wc == 0 && !tl_ab)))
                 continue;
-            wa /= area;
-            wb /= area;
-            wc /= area;
-            uint32_t sample = 0xffffffff;
+            float fa = wa * inv_area, fb = wb * inv_area, fc = wc * inv_area;
+            uint32_t sample = 0xffffffffu;
             if (tex) {
-                float u = wa * a.u + wb * b.u + wc * c.u, v = wa * a.v + wb * b.v + wc * c.v;
-                unsigned tx = fminf(tex->width - 1, fmaxf(0, u * tex->width));
-                unsigned ty = fminf(tex->height - 1, fmaxf(0, v * tex->height));
-                sample = mem_rd32(mem, tex->pixels + 4 * (ty * tex->width + tx));
-                if (!tex->alpha)
-                    sample |= 0xff000000;
+                float u = fa * a.u + fb * b.u + fc * c.u;
+                float v = fa * a.v + fb * b.v + fc * c.v;
+                int tx = (int)(u * (float)tex->width);
+                int ty = (int)(v * (float)tex->height);
+                if (tx < 0) tx = 0; else if (tx >= (int)tex->width) tx = (int)tex->width - 1;
+                if (ty < 0) ty = 0; else if (ty >= (int)tex->height) ty = (int)tex->height - 1;
+                sample = tex_base[(size_t)ty * tex->width + tx] | opaque_mask;
             }
-            uint32_t src = 0;
-            for (unsigned k = 0; k < 32; k += 8) {
-                unsigned color = roundf(wa * ((a.diffuse >> k) & 255) + wb * ((b.diffuse >> k) & 255) +
-                                        wc * ((c.diffuse >> k) & 255));
-                src |= ((color * ((sample >> k) & 255) + 127) / 255) << k;
+            uint32_t src;
+            if (uniform_diff) {
+                src = modulate_pixel(sample, a.diffuse);
+            } else {
+                src = 0;
+                for (unsigned k = 0; k < 32; k += 8) {
+                    unsigned color = (unsigned)(fa * ((a.diffuse >> k) & 255u) +
+                                                fb * ((b.diffuse >> k) & 255u) +
+                                                fc * ((c.diffuse >> k) & 255u) + 0.5f);
+                    src |= ((color * ((sample >> k) & 255u) + 127u) / 255u) << k;
+                }
             }
-            uint32_t addr = dst->pixels + 4 * (y * dst->width + x);
-            mem_wr32(mem, addr, blend(src, mem_rd32(mem, addr), p->render_state[27]));
+            if (!blend_on)
+                drow[x] = src;
+            else if (src >> 24)
+                drow[x] = blend_pixel(src, drow[x], true, dest_blend);
         }
+    }
 }
 
 static void device_method(DD2Process* process, uint32_t method) {
@@ -390,23 +592,53 @@ static void device_method(DD2Process* process, uint32_t method) {
         finish(cpu, 2, 0);
         break;
     case 25: {
-        if (arg(cpu, 1) == 2 && arg(cpu, 2) == 0x1c4 && !process->textures[0]) {
-            draw_lines(process, arg(cpu, 3), arg(cpu, 4));
+        uint32_t ptype = arg(cpu, 1), fvf = arg(cpu, 2), vaddr = arg(cpu, 3), count = arg(cpu, 4);
+        if (ptype == 2 && fvf == 0x1c4 && !process->textures[0]) {
+            draw_lines(process, vaddr, count);
             finish(cpu, 6, 0);
             break;
         }
-        if (arg(cpu, 1) == 6 && arg(cpu, 2) == 0x1c4 && arg(cpu, 4) >= 3) {
+        if (ptype == 6 && fvf == 0x1c4 && count >= 3) {
+            if (count == 4) {
+                Vertex q[4];
+                memcpy(q, mem + vaddr, sizeof(q));
+                if (draw_quad_fast(process, q)) {
+                    finish(cpu, 6, 0);
+                    break;
+                }
+            }
             Vertex v[3];
-            memcpy(v, mem + arg(cpu, 3), 2 * sizeof(Vertex));
-            for (unsigned i = 2; i < arg(cpu, 4); i++) {
-                memcpy(&v[2], mem + arg(cpu, 3) + i * sizeof(Vertex), sizeof(Vertex));
+            memcpy(v, mem + vaddr, 2 * sizeof(Vertex));
+            for (unsigned i = 2; i < count; i++) {
+                memcpy(&v[2], mem + vaddr + i * sizeof(Vertex), sizeof(Vertex));
                 triangle(process, v[0], v[1], v[2]);
                 v[1] = v[2];
             }
             finish(cpu, 6, 0);
             break;
         }
-        fprintf(stderr, "primitive %u FVF %x\n", arg(cpu, 1), arg(cpu, 2));
+        if (ptype == 4 && fvf == 0x1c4 && count >= 3) {
+            for (unsigned i = 0; i + 2 < count; i += 3) {
+                Vertex v[3];
+                memcpy(v, mem + vaddr + i * sizeof(Vertex), sizeof(v));
+                triangle(process, v[0], v[1], v[2]);
+            }
+            finish(cpu, 6, 0);
+            break;
+        }
+        if (ptype == 5 && fvf == 0x1c4 && count >= 3) {
+            Vertex v[3];
+            memcpy(v, mem + vaddr, 2 * sizeof(Vertex));
+            for (unsigned i = 2; i < count; i++) {
+                memcpy(&v[2], mem + vaddr + i * sizeof(Vertex), sizeof(Vertex));
+                triangle(process, v[0], v[1], v[2]);
+                v[0] = v[1];
+                v[1] = v[2];
+            }
+            finish(cpu, 6, 0);
+            break;
+        }
+        fprintf(stderr, "primitive %u FVF %x\n", ptype, fvf);
         recomp_unimplemented(cpu, method, "draw primitive");
         break;
     }
@@ -473,17 +705,27 @@ static void display_method(DD2Process* process, uint32_t method) {
         finish(cpu, 3, 0);
         break;
     }
-    case 5: { // CreatePalette
-        if (first != 0x44 || !arg(cpu, 2) || process->palette_count == DD2_MAX_SURFACES ||
-            PIXEL_LIMIT - process->next_pixel < 1024)
+    case 5: { // CreatePalette (recycle released palette slots)
+        if (first != 0x44 || !arg(cpu, 2))
             recomp_unimplemented(cpu, first, "unsupported palette");
-        uint32_t index = process->palette_count++;
+        uint32_t index = process->palette_count;
+        for (uint32_t i = 0; i < process->palette_count; i++) {
+            if (!process->palettes[i].refs) {
+                index = i;
+                break;
+            }
+        }
+        if (index == process->palette_count) {
+            if (process->palette_count == DD2_MAX_SURFACES || PIXEL_LIMIT - process->next_pixel < 1024)
+                recomp_unimplemented(cpu, first, "palette arena full");
+            process->palette_count++;
+            process->palettes[index].entries = process->next_pixel;
+            process->next_pixel += 1024;
+        }
         uint32_t address = PALETTE_OBJECTS + 4 * index;
         object(mem, address, PALETTE_TABLE, PALETTE_METHODS);
         process->palettes[index].refs = 1;
-        process->palettes[index].entries = process->next_pixel;
-        memcpy(mem + process->next_pixel, mem + arg(cpu, 2), 1024);
-        process->next_pixel += 1024;
+        memcpy(mem + process->palettes[index].entries, mem + arg(cpu, 2), 1024);
         mem_wr32(mem, arg(cpu, 3), address);
         finish(cpu, 5, 0);
         break;

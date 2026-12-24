@@ -1,10 +1,18 @@
 #include "startup.h"
 #include "dd2_images.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
-#include <wctype.h>
 #include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+
+uint32_t dd2_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u);
+}
 
 // Recycle guest addresses without putting host pointers in translated memory.
 // Each 16-byte header stores the requested size, capacity class, free-list link
@@ -24,8 +32,11 @@ static uint32_t allocate(DD2Process* p, uint32_t owner, uint32_t bytes) {
         memset(mem + base + 16, 0, bytes);
     } else {
         base = p->heap_next;
-        if (base >= end - 16 || capacity > end - base - 16)
+        if (base >= end - 16 || capacity > end - base - 16) {
+            if (getenv("DD2_TRACE_HEAP"))
+                fprintf(stderr, "HeapAlloc OOM: req=%u cap=%u heap_next=%x\n", bytes, capacity, p->heap_next);
             return 0;
+        }
         p->heap_next = base + 16 + capacity;
         mem_wr32(mem, base + 4, bin);
     }
@@ -103,12 +114,12 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
             dst = first;
             capacity = arg(cpu, 1);
         }
-        uint32_t size = strlen(path);
+        uint32_t size = (uint32_t)strlen(path);
         if (capacity > size)
             memcpy(mem + dst, path, size + 1);
         finish(cpu, 2, size + (capacity <= size));
     } else if (!strcmp(name, "GetShortPathNameA")) {
-        uint32_t size = strlen((char*)mem + first);
+        uint32_t size = (uint32_t)strlen((char*)mem + first);
         uint32_t capacity = arg(cpu, 2);
         if (capacity > size)
             memmove(mem + arg(cpu, 1), mem + first, size + 1);
@@ -120,16 +131,20 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
             cpu->last_error = 3;
         finish(cpu, 1, valid);
     } else if (!strcmp(name, "CreateMutexA")) {
-        // Private, single-instance test process.
+        // Private, single-instance process.
         cpu->last_error = 0;
         finish(cpu, 3, 0x4000 + ++process->mutex_count);
+    } else if (!strcmp(name, "CreateEventA")) {
+        cpu->last_error = 0;
+        finish(cpu, 4, 0x4000 + ++process->mutex_count);
     } else if (!strcmp(name, "ReleaseMutex") || !strcmp(name, "CloseHandle")) {
-        finish(cpu, 1, first > 0x4000 && first <= 0x4000 + process->mutex_count);
+        finish(cpu, 1, (first > 0x4000 && first <= 0x4000 + process->mutex_count) ||
+                           (first >= 0x4100 && first < 0x4100 + process->worker_count));
     } else if (!strcmp(name, "GetTimeZoneInformation")) {
         memset(mem + first, 0, 172);
         finish(cpu, 1, 0);
     } else if (!strcmp(name, "CreateThread")) {
-        // The headless startup fixture records workers without running their event loops.
+        // Record workers without spawning concurrent guest threads.
         uint32_t i = process->worker_count;
         if (i >= 2 || arg(cpu, 4))
             recomp_unimplemented(cpu, slot, "unexpected worker");
@@ -141,22 +156,33 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 6, 0x4100 + i);
     } else if (!strcmp(name, "SetThreadPriority")) {
         finish(cpu, 2, first - 0x4100 < process->worker_count);
-    } else if (!strcmp(name, "FindFirstFileA")) {
-        if (getenv("DD2_TRACE_IMPORTS"))
-            fprintf(stderr, "search: %s\n", mem + first);
-        cpu->last_error = 2;
-        finish(cpu, 2, UINT32_MAX);
+    } else if (!strcmp(name, "GetExitCodeThread")) {
+        if (arg(cpu, 1))
+            mem_wr32(mem, arg(cpu, 1), 0);
+        finish(cpu, 2, 1);
+    } else if (!strcmp(name, "Sleep")) {
+        uint32_t ms = first;
+        if (process->sleep_ms_cap && ms > process->sleep_ms_cap)
+            ms = process->sleep_ms_cap;
+        if (ms > 0 && process->sleep_ms_cap != UINT32_MAX) {
+            struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L};
+            nanosleep(&ts, NULL);
+        }
+        finish(cpu, 1, 0);
     } else if (!strcmp(name, "LoadLibraryA")) {
         if (getenv("DD2_TRACE_IMPORTS"))
             fprintf(stderr, "load: %s\n", mem + first);
         cpu->last_error = 126;
         finish(cpu, 1, 0);
+    } else if (!strcmp(name, "FreeLibrary")) {
+        finish(cpu, 1, 1);
     } else if (!strcmp(name, "OutputDebugStringA")) {
         if (getenv("DD2_TRACE_IMPORTS") || getenv("DD2_TRACE_DEBUG"))
             fprintf(stderr, "guest: %.512s\n", mem + first);
         finish(cpu, 1, 0);
     } else if (!strcmp(name, "WaitForSingleObject")) {
-        if (first <= 0x4000 || first > 0x4000 + process->mutex_count)
+        if ((first <= 0x4000 || first > 0x4000 + process->mutex_count) &&
+            !(first >= 0x4100 && first < 0x4100 + process->worker_count))
             recomp_unimplemented(cpu, slot, "wait on unknown handle");
         finish(cpu, 2, 0);
     } else if (!strcmp(name, "InterlockedExchange")) {
@@ -177,6 +203,8 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 1, 1);
     } else if (!strcmp(name, "HeapCreate")) {
         finish(cpu, 3, ++process->heaps);
+    } else if (!strcmp(name, "HeapDestroy")) {
+        finish(cpu, 1, 1);
     } else if (!strcmp(name, "HeapAlloc")) {
         finish(cpu, 3, allocate(process, first, arg(cpu, 2)));
     } else if (!strcmp(name, "HeapSize")) {
@@ -186,6 +214,16 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 4, resize_block(process, first, arg(cpu, 1), arg(cpu, 2), arg(cpu, 3)));
     } else if (!strcmp(name, "HeapFree")) {
         finish(cpu, 3, release_block(process, first, arg(cpu, 2)));
+    } else if (!strcmp(name, "GlobalAlloc")) {
+        finish(cpu, 2, allocate(process, 0x7fff0001u, arg(cpu, 1)));
+    } else if (!strcmp(name, "GlobalLock")) {
+        finish(cpu, 1, first);
+    } else if (!strcmp(name, "GlobalUnlock")) {
+        finish(cpu, 1, 1);
+    } else if (!strcmp(name, "VirtualAlloc")) {
+        finish(cpu, 4, allocate(process, 0x7fff0002u, arg(cpu, 1)));
+    } else if (!strcmp(name, "VirtualFree")) {
+        finish(cpu, 3, release_block(process, 0x7fff0002u, first));
     } else if (!strcmp(name, "InitializeCriticalSection") || !strcmp(name, "DeleteCriticalSection") ||
                !strcmp(name, "EnterCriticalSection") || !strcmp(name, "LeaveCriticalSection")) {
         finish(cpu, 1, 0);
@@ -212,12 +250,13 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "GetSystemTimeAsFileTime")) {
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
-        mem_wr64(mem, first, (now.tv_sec + UINT64_C(11644473600)) * 10000000 + now.tv_nsec / 100);
+        mem_wr64(mem, first, ((uint64_t)now.tv_sec + UINT64_C(11644473600)) * 10000000 + (uint64_t)now.tv_nsec / 100);
         finish(cpu, 1, 0);
     } else if (!strcmp(name, "GetTickCount") || !strcmp(name, "QueryPerformanceCounter")) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        uint64_t micros = (uint64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+        uint64_t micros =
+            (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_nsec / 1000 + process->time_offset_ms * 1000u;
         if (name[0] == 'G')
             finish(cpu, 0, (uint32_t)(micros / 1000));
         else {
@@ -226,6 +265,8 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         }
     } else if (!strcmp(name, "GetCurrentThreadId") || !strcmp(name, "GetCurrentProcessId")) {
         finish(cpu, 0, 1);
+    } else if (!strcmp(name, "GetCurrentProcess")) {
+        finish(cpu, 0, UINT32_MAX);
     } else if (!strcmp(name, "GetLastError")) {
         finish(cpu, 0, cpu->last_error);
     } else if (!strcmp(name, "SetLastError")) {
@@ -235,6 +276,86 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 0, 1252);
     } else if (!strcmp(name, "GetOEMCP")) {
         finish(cpu, 0, 437);
+    } else if (!strcmp(name, "GetUserDefaultLCID")) {
+        finish(cpu, 0, 0x0409);
+    } else if (!strcmp(name, "IsValidLocale") || !strcmp(name, "IsValidCodePage")) {
+        finish(cpu, name[7] == 'L' ? 2 : 1, 1);
+    } else if (!strcmp(name, "GetLocaleInfoA")) {
+        const char* val = "0";
+        uint32_t lctype = arg(cpu, 1) & 0xffffu;
+        if (lctype == 0x1004)
+            val = "1252";
+        else if (lctype == 0x000e)
+            val = ".";
+        else if (lctype == 0x000f)
+            val = ",";
+        uint32_t dst = arg(cpu, 2), cap = arg(cpu, 3);
+        uint32_t len = (uint32_t)strlen(val) + 1;
+        if (cap >= len && dst)
+            memcpy(mem + dst, val, len);
+        finish(cpu, 4, len);
+    } else if (!strcmp(name, "GetDateFormatA") || !strcmp(name, "GetTimeFormatA")) {
+        const char* val = name[3] == 'D' ? "1/1/2006" : "12:00:00";
+        uint32_t dst = arg(cpu, 4), cap = arg(cpu, 5);
+        uint32_t len = (uint32_t)strlen(val) + 1;
+        if (cap >= len && dst)
+            memcpy(mem + dst, val, len);
+        finish(cpu, 6, len);
+    } else if (!strcmp(name, "CompareStringA")) {
+        uint32_t flags = arg(cpu, 1);
+        const char* s1 = (const char*)mem + arg(cpu, 2);
+        int32_t c1 = (int32_t)arg(cpu, 3);
+        const char* s2 = (const char*)mem + arg(cpu, 4);
+        int32_t c2 = (int32_t)arg(cpu, 5);
+        size_t n1 = c1 < 0 ? strlen(s1) : (size_t)c1;
+        size_t n2 = c2 < 0 ? strlen(s2) : (size_t)c2;
+        size_t n = n1 < n2 ? n1 : n2;
+        int cmp = 0;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char a = (unsigned char)s1[i], b = (unsigned char)s2[i];
+            if (flags & 1u) {
+                a = (unsigned char)tolower(a);
+                b = (unsigned char)tolower(b);
+            }
+            if (a != b) {
+                cmp = a < b ? -1 : 1;
+                break;
+            }
+        }
+        if (!cmp && n1 != n2)
+            cmp = n1 < n2 ? -1 : 1;
+        finish(cpu, 6, cmp < 0 ? 1u : cmp == 0 ? 2u : 3u);
+    } else if (!strcmp(name, "CompareStringW")) {
+        uint32_t flags = arg(cpu, 1);
+        uint32_t p1 = arg(cpu, 2), p2 = arg(cpu, 4);
+        int32_t c1 = (int32_t)arg(cpu, 3), c2 = (int32_t)arg(cpu, 5);
+        size_t n1 = 0, n2 = 0;
+        if (c1 < 0)
+            while (mem_rd16(mem, p1 + 2 * n1))
+                n1++;
+        else
+            n1 = (size_t)c1;
+        if (c2 < 0)
+            while (mem_rd16(mem, p2 + 2 * n2))
+                n2++;
+        else
+            n2 = (size_t)c2;
+        size_t n = n1 < n2 ? n1 : n2;
+        int cmp = 0;
+        for (size_t i = 0; i < n; i++) {
+            uint16_t a = mem_rd16(mem, p1 + 2 * i), b = mem_rd16(mem, p2 + 2 * i);
+            if (flags & 1u) {
+                a = (uint16_t)towlower(a);
+                b = (uint16_t)towlower(b);
+            }
+            if (a != b) {
+                cmp = a < b ? -1 : 1;
+                break;
+            }
+        }
+        if (!cmp && n1 != n2)
+            cmp = n1 < n2 ? -1 : 1;
+        finish(cpu, 6, cmp < 0 ? 1u : cmp == 0 ? 2u : 3u);
     } else if (!strcmp(name, "GetCPInfo")) {
         uint32_t info = arg(cpu, 1);
         memset(mem + info, 0, 20);
@@ -257,10 +378,29 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         for (uint32_t i = 0; capacity && i < count; ++i) {
             uint16_t ch = mem_rd16(mem, src + 2 * i);
             if (flags & 0x100)
-                ch = towlower(ch);
+                ch = (uint16_t)towlower(ch);
             if (flags & 0x200)
-                ch = towupper(ch);
+                ch = (uint16_t)towupper(ch);
             mem_wr16(mem, dst + 2 * i, ch);
+        }
+        finish(cpu, 6, count);
+    } else if (!strcmp(name, "LCMapStringA")) {
+        uint32_t flags = arg(cpu, 1), src = arg(cpu, 2), count = arg(cpu, 3);
+        uint32_t dst = arg(cpu, 4), capacity = arg(cpu, 5);
+        if (count == UINT32_MAX) {
+            count = (uint32_t)strlen((char*)mem + src) + 1;
+        }
+        if (capacity && capacity < count) {
+            cpu->last_error = 122;
+            count = 0;
+        }
+        for (uint32_t i = 0; capacity && i < count; ++i) {
+            uint8_t ch = mem[src + i];
+            if (flags & 0x100)
+                ch = (uint8_t)tolower(ch);
+            if (flags & 0x200)
+                ch = (uint8_t)toupper(ch);
+            mem[dst + i] = ch;
         }
         finish(cpu, 6, count);
     } else if (!strcmp(name, "GetStringTypeW")) {
@@ -317,6 +457,16 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
                 mem_wr16(mem, dest + 2 * i, ch);
         }
         finish(cpu, wide ? 8 : 6, count);
+    } else if (!strcmp(name, "lstrcpynA")) {
+        uint32_t dst = first, src = arg(cpu, 1);
+        int32_t maxc = (int32_t)arg(cpu, 2);
+        if (maxc > 0) {
+            int32_t i = 0;
+            for (; i + 1 < maxc && mem[src + i]; i++)
+                mem[dst + i] = mem[src + i];
+            mem[dst + i] = '\0';
+        }
+        finish(cpu, 3, dst);
     } else if (!strcmp(name, "GetCommandLineA")) {
         finish(cpu, 0, 0x60000);
     } else if (!strcmp(name, "GetStartupInfoA")) {
@@ -334,7 +484,7 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "GetModuleFileNameA")) {
         const char* path = first == DD2_DLL_IMAGE_BASE ? "C:\\DD2\\pflib.dll" : "C:\\DD2\\dinerdash2.exe";
         uint32_t size = arg(cpu, 2);
-        uint32_t count = strlen(path) < size ? strlen(path) : size;
+        uint32_t count = strlen(path) < size ? (uint32_t)strlen(path) : size;
         memcpy(mem + arg(cpu, 1), path, count + (count < size));
         finish(cpu, 3, count);
     } else if (!strcmp(name, "GetModuleHandleA")) {
@@ -355,18 +505,28 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         uint32_t previous = process->unhandled_filter;
         process->unhandled_filter = first;
         finish(cpu, 1, previous);
+    } else if (!strcmp(name, "IsBadReadPtr") || !strcmp(name, "IsBadWritePtr") || !strcmp(name, "IsBadCodePtr")) {
+        finish(cpu, strcmp(name, "IsBadCodePtr") ? 2 : 1, first == 0);
+    } else if (!strcmp(name, "GetDriveTypeA")) {
+        finish(cpu, 1, 3); // DRIVE_FIXED
+    } else if (!strcmp(name, "WritePrivateProfileStringA")) {
+        finish(cpu, 4, 1);
+    } else if (!strcmp(name, "ExitProcess")) {
+        process->quit_posted = true;
+        finish(cpu, 1, 0);
     } else {
         recomp_unimplemented(cpu, slot, name);
     }
 }
 
 void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const char* name) {
+    DD2Process* process = (DD2Process*)cpu;
     if (getenv("DD2_TRACE_IMPORTS"))
         fprintf(stderr, "%08x %s!%s\n", mem_rd32(cpu->mem, cpu->esp), dll, name);
     if (!strcasecmp(dll, "ddraw.dll") && !strcmp(name, "DirectDrawCreateEx")) {
-        dd2_create_display((DD2Process*)cpu);
+        dd2_create_display(process);
     } else if (!strcasecmp(dll, "dsound.dll") && !strcmp(name, "ord_1")) {
-        // DirectSoundCreate on the headless test host: DSERR_NODRIVER.
+        // DirectSoundCreate on the headless test host until M5 audio is wired: DSERR_NODRIVER.
         mem_wr32(cpu->mem, arg(cpu, 1), 0);
         finish(cpu, 3, 0x88780078u);
     } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoInitialize")) {
@@ -376,6 +536,46 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
                                          0x8a, 0x37, 0xa0, 0xff, 0x80, 0x93, 0xaf, 0x62};
         memcpy(cpu->mem + arg(cpu, 0), guid, sizeof(guid));
         finish(cpu, 1, 0);
+    } else if (!strcasecmp(dll, "shell32.dll") && !strcmp(name, "SHGetSpecialFolderPathA")) {
+        const char* path = "C:\\DD2Save";
+        uint32_t dst = arg(cpu, 1);
+        if (process->save_dir && dst) {
+            memcpy(cpu->mem + dst, path, strlen(path) + 1);
+            finish(cpu, 4, 1);
+        } else {
+            finish(cpu, 4, 0);
+        }
+    } else if (!strcasecmp(dll, "shell32.dll") && !strcmp(name, "ShellExecuteA")) {
+        // Safe offline no-op for "Get More Diner Dash!" / external URLs.
+        finish(cpu, 6, 33);
+    } else if (!strcasecmp(dll, "advapi32.dll")) {
+        if (!strcmp(name, "RegOpenKeyExA"))
+            finish(cpu, 5, 2); // ERROR_FILE_NOT_FOUND
+        else if (!strcmp(name, "RegSetValueExA"))
+            finish(cpu, 6, 0);
+        else if (!strcmp(name, "RegFlushKey") || !strcmp(name, "RegCloseKey"))
+            finish(cpu, 1, 0);
+        else
+            recomp_unimplemented(cpu, slot, name);
+    } else if (!strcasecmp(dll, "wininet.dll")) {
+        // Offline mode: fail InternetOpen / requests cleanly so local high scores work.
+        cpu->last_error = 12007;
+        if (!strcmp(name, "InternetOpenA") || !strcmp(name, "HttpOpenRequestA") || !strcmp(name, "HttpQueryInfoA"))
+            finish(cpu, !strcmp(name, "HttpOpenRequestA") ? 8 : 5, 0);
+        else if (!strcmp(name, "InternetConnectA"))
+            finish(cpu, 8, 0);
+        else if (!strcmp(name, "InternetOpenUrlA"))
+            finish(cpu, 6, 0);
+        else if (!strcmp(name, "InternetCloseHandle"))
+            finish(cpu, 1, 1);
+        else if (!strcmp(name, "InternetReadFile") || !strcmp(name, "InternetQueryDataAvailable") ||
+                 !strcmp(name, "InternetSetOptionA") || !strcmp(name, "InternetQueryOptionA") ||
+                 !strcmp(name, "HttpAddRequestHeadersA") || !strcmp(name, "InternetCrackUrlA"))
+            finish(cpu, 4, 0);
+        else if (!strcmp(name, "HttpSendRequestA"))
+            finish(cpu, 5, 0);
+        else
+            recomp_unimplemented(cpu, slot, name);
     } else if (!strcasecmp(dll, "gdi32.dll") && !strcmp(name, "GetDeviceCaps")) {
         uint32_t result = 0;
         switch (arg(cpu, 1)) {
@@ -400,19 +600,54 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
             break;
         }
         finish(cpu, 2, result);
-    } else if (!strcasecmp(dll, "user32.dll"))
-        dd2_user32((DD2Process*)cpu, slot, name);
-    else if (!strcasecmp(dll, "gdi32.dll") && !strcmp(name, "GetStockObject"))
+    } else if (!strcasecmp(dll, "user32.dll")) {
+        dd2_user32(process, slot, name);
+    } else if (!strcasecmp(dll, "gdi32.dll") && !strcmp(name, "GetStockObject")) {
         finish(cpu, 1, 0x6000 + arg(cpu, 0));
-    else if (!strcasecmp(dll, "version.dll") && !strcmp(name, "GetFileVersionInfoSizeA")) {
-        if (arg(cpu, 1))
-            mem_wr32(cpu->mem, arg(cpu, 1), 0);
-        cpu->last_error = 1812;
-        finish(cpu, 2, 0);
-    } else if (!strcasecmp(dll, "winmm.dll") && !strcmp(name, "timeGetTime"))
-        kernel32((DD2Process*)cpu, "GetTickCount", slot);
-    else if (!strcasecmp(dll, "kernel32.dll"))
-        kernel32((DD2Process*)cpu, name, slot);
-    else
+    } else if (!strcasecmp(dll, "version.dll")) {
+        if (!strcmp(name, "GetFileVersionInfoSizeA")) {
+            if (arg(cpu, 1))
+                mem_wr32(cpu->mem, arg(cpu, 1), 0);
+            finish(cpu, 2, 64);
+        } else if (!strcmp(name, "GetFileVersionInfoA")) {
+            uint32_t len = arg(cpu, 2), dst = arg(cpu, 3);
+            if (len >= 52 && dst) {
+                memset(cpu->mem + dst, 0, 52);
+                mem_wr32(cpu->mem, dst + 0, 0xfeef04bdu);
+                mem_wr32(cpu->mem, dst + 4, 0x00010000u);
+                mem_wr32(cpu->mem, dst + 8, 0x00010000u);  // 1.0
+                mem_wr32(cpu->mem, dst + 12, 0x000000e4u); // 0.228 -> 1.0.0.228
+                mem_wr32(cpu->mem, dst + 16, 0x00010000u);
+                mem_wr32(cpu->mem, dst + 20, 0x000000e4u);
+                finish(cpu, 4, 1);
+            } else {
+                finish(cpu, 4, 0);
+            }
+        } else if (!strcmp(name, "VerQueryValueA")) {
+            uint32_t block = arg(cpu, 0);
+            const char* sub = (const char*)cpu->mem + arg(cpu, 1);
+            uint32_t out_ptr = arg(cpu, 2), out_len = arg(cpu, 3);
+            if (!strcmp(sub, "\\")) {
+                if (out_ptr)
+                    mem_wr32(cpu->mem, out_ptr, block);
+                if (out_len)
+                    mem_wr32(cpu->mem, out_len, 52);
+                finish(cpu, 4, 1);
+            } else {
+                if (out_ptr)
+                    mem_wr32(cpu->mem, out_ptr, 0);
+                if (out_len)
+                    mem_wr32(cpu->mem, out_len, 0);
+                finish(cpu, 4, 0);
+            }
+        } else {
+            recomp_unimplemented(cpu, slot, name);
+        }
+    } else if (!strcasecmp(dll, "winmm.dll") && !strcmp(name, "timeGetTime")) {
+        kernel32(process, "GetTickCount", slot);
+    } else if (!strcasecmp(dll, "kernel32.dll")) {
+        kernel32(process, name, slot);
+    } else {
         recomp_unimplemented(cpu, slot, name);
+    }
 }

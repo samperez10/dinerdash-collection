@@ -1,21 +1,43 @@
 #include "startup.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define FIRST_HANDLE 0x100u
+#define FIRST_FIND 0x300u
 
-// Resolve game paths against the supplied asset directory. Never open the
-// host paths of Windows drive names, or follow symlinks outside the mount.
-static bool resolve_asset(DD2Process* process, const char* name, char* path) {
-    char relative[PATH_MAX];
-    if (!process->assets || strlen(name) >= sizeof(relative))
+static bool normalize_rel(const char* name, char* out, size_t cap) {
+    size_t n = strlen(name);
+    if (n >= cap)
         return false;
-    strcpy(relative, name);
-    for (char* p = relative; *p; p++)
-        if (*p == '\\')
-            *p = '/';
+    for (size_t i = 0; i <= n; i++)
+        out[i] = name[i] == '\\' ? '/' : name[i];
+    return true;
+}
+
+static bool has_dotdot(const char* rel) {
+    const char* p = rel;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0'))
+            return true;
+        while (*p && *p != '/')
+            p++;
+    }
+    return false;
+}
+
+// Extract relative path under "assets/" if the guest path refers to game assets.
+static bool extract_asset_rel(const char* name, char* rel_out, size_t cap) {
+    char relative[PATH_MAX];
+    if (!normalize_rel(name, relative, sizeof(relative)))
+        return false;
     const char* local = relative;
     if (!strncasecmp(local, "c:/dd2/", 7))
         local += 7;
@@ -23,40 +45,235 @@ static bool resolve_asset(DD2Process* process, const char* name, char* path) {
         local += 2;
     if (strncasecmp(local, "assets/", 7))
         return false;
+    const char* tail = local + 7;
+    while (*tail == '/')
+        tail++;
+    if (!*tail || has_dotdot(tail) || strlen(tail) >= cap)
+        return false;
+    strcpy(rel_out, tail);
+    return true;
+}
+
+// Resolve game asset paths against the supplied POSIX asset directory.
+static bool resolve_asset_posix(DD2Process* process, const char* name, char* path) {
+    char rel[PATH_MAX];
+    if (!process->assets || !extract_asset_rel(name, rel, sizeof(rel)))
+        return false;
     char candidate[PATH_MAX];
     size_t len = strlen(process->assets);
-    if (snprintf(candidate, sizeof(candidate), "%s/%s", process->assets, local + 7) >= PATH_MAX)
+    if (snprintf(candidate, sizeof(candidate), "%s/%s", process->assets, rel) >= PATH_MAX)
         return false;
     return realpath(candidate, path) && !strncmp(process->assets, path, len) && path[len] == '/';
 }
 
+// Resolve writable save paths under C:\DD2Save\ or non-asset paths under C:\DD2\.
+static bool resolve_save_path(DD2Process* process, const char* name, char* out, size_t cap) {
+    char relative[PATH_MAX];
+    if (!process->save_dir || !normalize_rel(name, relative, sizeof(relative)))
+        return false;
+    const char* local = relative;
+    if (!strncasecmp(local, "c:/dd2save", 10)) {
+        local += 10;
+        if (*local == '/')
+            local++;
+        else if (*local != '\0')
+            return false;
+    } else if (!strncasecmp(local, "c:/dd2/", 7)) {
+        local += 7;
+        while (*local == '/')
+            local++;
+        if (!strncasecmp(local, "assets/", 7) || !strcasecmp(local, "assets") ||
+            !strcasecmp(local, "logfile.txt") || !strcasecmp(local, "dinerdash2.exe") ||
+            !strcasecmp(local, "pflib.dll"))
+            return false;
+    } else {
+        return false;
+    }
+    if (has_dotdot(local))
+        return false;
+    // Trim trailing slashes
+    char clean[PATH_MAX];
+    strncpy(clean, local, sizeof(clean) - 1);
+    clean[sizeof(clean) - 1] = '\0';
+    size_t len = strlen(clean);
+    while (len > 0 && clean[len - 1] == '/')
+        clean[--len] = '\0';
+    if (len == 0)
+        return snprintf(out, cap, "%s", process->save_dir) < (int)cap;
+    return snprintf(out, cap, "%s/%s", process->save_dir, clean) < (int)cap;
+}
+
+static bool mkdir_recursive(const char* path) {
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s", path) >= PATH_MAX)
+        return false;
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                return false;
+            *p = '/';
+        }
+    }
+    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+}
+
+// Case-insensitive Windows wildcard match (* and ?; *.* matches everything).
+static bool match_win_pattern(const char* pat, const char* str) {
+    if (!strcmp(pat, "*.*") || !strcmp(pat, "*"))
+        return true;
+    const char *p = pat, *s = str, *star_p = NULL, *star_s = NULL;
+    while (*s) {
+        if (*p == '*') {
+            star_p = p++;
+            star_s = s;
+        } else if (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s)) {
+            p++;
+            s++;
+        } else if (star_p) {
+            p = star_p + 1;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (*p == '*')
+        p++;
+    return *p == '\0';
+}
+
+static void fill_find_data(uint8_t* mem, uint32_t addr, const char* dir, const char* entry_name) {
+    memset(mem + addr, 0, 320);
+    char full[PATH_MAX];
+    struct stat st;
+    uint32_t attrs = 0x80u;
+    uint64_t fsize = 0;
+    if (snprintf(full, sizeof(full), "%s/%s", dir, entry_name) < PATH_MAX && stat(full, &st) == 0) {
+        attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
+        fsize = (uint64_t)st.st_size;
+    }
+    mem_wr32(mem, addr + 0, attrs);
+    mem_wr32(mem, addr + 28, (uint32_t)(fsize >> 32));
+    mem_wr32(mem, addr + 32, (uint32_t)(fsize & 0xffffffffu));
+    size_t n = strlen(entry_name);
+    if (n > 259)
+        n = 259;
+    memcpy(mem + addr + 44, entry_name, n);
+    mem[addr + 44 + n] = '\0';
+}
+
+static bool find_next_entry(DD2Find* f, uint8_t* mem, uint32_t out_addr) {
+    if (!f->active || !f->dirp)
+        return false;
+    struct dirent* de;
+    while ((de = readdir((DIR*)f->dirp)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+            continue;
+        if (match_win_pattern(f->pattern, de->d_name)) {
+            fill_find_data(mem, out_addr, f->dir, de->d_name);
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t open_file(DD2Process* process, const char* name, uint32_t access, uint32_t mode) {
     char path[PATH_MAX];
+    char rel[PATH_MAX];
     CpuContext* cpu = &process->cpu;
-    FILE* file = NULL;
-    bool logging = !strcasecmp(name, "C:\\DD2/logfile.txt") || !strcasecmp(name, "C:\\playground.log");
-    if (logging && mode == 2) {
-        file = tmpfile();
-    } else if (!(access & 0x40000000u) && mode == 3 && resolve_asset(process, name, path)) {
-        file = fopen(path, "rb");
+    void* handle = NULL;
+    DD2FileKind kind = DD2_FILE_NONE;
+
+    bool logging = !strcasecmp(name, "C:\\DD2/logfile.txt") || !strcasecmp(name, "C:\\playground.log") ||
+                   !strcasecmp(name, "C:\\DD2\\logfile.txt");
+    if (logging && (mode == 2 || mode == 4)) {
+        handle = tmpfile();
+        kind = DD2_FILE_LOG;
+    } else if (resolve_save_path(process, name, path, sizeof(path))) {
+        bool want_write = (access & 0x40000000u) != 0;
+        const char* fmode = NULL;
+        struct stat st;
+        bool exists = stat(path, &st) == 0;
+        if (mode == 1) { // CREATE_NEW
+            if (!exists)
+                fmode = "w+b";
+        } else if (mode == 2) { // CREATE_ALWAYS
+            fmode = "w+b";
+        } else if (mode == 3) { // OPEN_EXISTING
+            if (exists)
+                fmode = want_write ? "r+b" : "rb";
+        } else if (mode == 4) { // OPEN_ALWAYS
+            fmode = exists ? (want_write ? "r+b" : "rb") : "w+b";
+        } else if (mode == 5) { // TRUNCATE_EXISTING
+            if (exists)
+                fmode = "w+b";
+        }
+        if (fmode) {
+            if (fmode[0] == 'w') {
+                char parent[PATH_MAX];
+                snprintf(parent, sizeof(parent), "%s", path);
+                char* slash = strrchr(parent, '/');
+                if (slash && slash != parent) {
+                    *slash = '\0';
+                    mkdir_recursive(parent);
+                }
+            }
+            handle = fopen(path, fmode);
+            if (handle)
+                kind = DD2_FILE_SAVE;
+        }
+    } else if (!(access & 0x40000000u) && (mode == 3 || mode == 4)) {
+        if (process->asset_ops && extract_asset_rel(name, rel, sizeof(rel))) {
+            handle = process->asset_ops->open(process->asset_ops->userdata, rel);
+            if (handle)
+                kind = DD2_FILE_ASSET_CUSTOM;
+        } else if (resolve_asset_posix(process, name, path)) {
+            handle = fopen(path, "rb");
+            if (handle)
+                kind = DD2_FILE_ASSET_STDIO;
+        }
     }
+
     if (getenv("DD2_TRACE_IMPORTS"))
-        fprintf(stderr, "open %s: %s\n", name, file ? "ok" : "unavailable");
-    if (!file) {
+        fprintf(stderr, "open %s (acc=%x mode=%u): %s\n", name, access, mode, handle ? "ok" : "unavailable");
+    if (!handle) {
         cpu->last_error = 2;
         return UINT32_MAX;
     }
     for (unsigned i = 0; i < DD2_MAX_FILES; i++) {
         if (!process->files[i]) {
-            process->files[i] = file;
-            process->is_log[i] = logging;
+            process->files[i] = handle;
+            process->file_kind[i] = kind;
             cpu->last_error = 0;
             return FIRST_HANDLE + i;
         }
     }
-    fclose(file);
+    if (kind == DD2_FILE_ASSET_CUSTOM)
+        process->asset_ops->close(handle);
+    else
+        fclose((FILE*)handle);
     cpu->last_error = 4;
     return UINT32_MAX;
+}
+
+void dd2_files_close_all(DD2Process* process) {
+    for (unsigned i = 0; i < DD2_MAX_FILES; i++) {
+        if (!process->files[i])
+            continue;
+        if (process->file_kind[i] == DD2_FILE_ASSET_CUSTOM && process->asset_ops)
+            process->asset_ops->close(process->files[i]);
+        else
+            fclose((FILE*)process->files[i]);
+        process->files[i] = NULL;
+        process->file_kind[i] = DD2_FILE_NONE;
+    }
+    for (unsigned i = 0; i < DD2_MAX_FINDS; i++) {
+        if (process->finds[i].active && process->finds[i].dirp) {
+            closedir((DIR*)process->finds[i].dirp);
+            process->finds[i].dirp = NULL;
+            process->finds[i].active = false;
+        }
+    }
 }
 
 bool dd2_file_call(DD2Process* process, const char* name) {
@@ -64,62 +281,235 @@ bool dd2_file_call(DD2Process* process, const char* name) {
     uint8_t* mem = cpu->mem;
     uint32_t first = arg(cpu, 0);
     uint32_t index = first - FIRST_HANDLE;
-    FILE* file = index < DD2_MAX_FILES ? process->files[index] : NULL;
+    void* handle = index < DD2_MAX_FILES ? process->files[index] : NULL;
+    DD2FileKind kind = index < DD2_MAX_FILES ? process->file_kind[index] : DD2_FILE_NONE;
+
     if (!strcmp(name, "GetFileAttributesA")) {
         const char* requested = (char*)mem + first;
-        char path[PATH_MAX];
+        char path[PATH_MAX], rel[PATH_MAX];
         struct stat st;
-        if (!strcasecmp(requested, "C:\\DD2"))
+        if (!strcasecmp(requested, "C:\\DD2") || !strcasecmp(requested, "C:\\DD2\\")) {
             finish(cpu, 1, 16);
-        else if (resolve_asset(process, requested, path) && !stat(path, &st))
+        } else if (resolve_save_path(process, requested, path, sizeof(path)) && !stat(path, &st)) {
             finish(cpu, 1, S_ISDIR(st.st_mode) ? 16 : 128);
-        else {
+        } else if (process->asset_ops && extract_asset_rel(requested, rel, sizeof(rel))) {
+            int st_res = process->asset_ops->stat(process->asset_ops->userdata, rel);
+            if (st_res == 2)
+                finish(cpu, 1, 16);
+            else if (st_res == 1)
+                finish(cpu, 1, 128);
+            else {
+                cpu->last_error = 2;
+                finish(cpu, 1, UINT32_MAX);
+            }
+        } else if (resolve_asset_posix(process, requested, path) && !stat(path, &st)) {
+            finish(cpu, 1, S_ISDIR(st.st_mode) ? 16 : 128);
+        } else {
             cpu->last_error = 2;
             finish(cpu, 1, UINT32_MAX);
         }
+    } else if (!strcmp(name, "SetFileAttributesA")) {
+        finish(cpu, 2, 1);
+    } else if (!strcmp(name, "CreateDirectoryA")) {
+        char path[PATH_MAX];
+        const char* requested = (char*)mem + first;
+        bool ok = resolve_save_path(process, requested, path, sizeof(path)) && mkdir_recursive(path);
+        cpu->last_error = ok ? 0 : 3;
+        finish(cpu, 2, ok);
     } else if (!strcmp(name, "DeleteFileA")) {
-        // No persistent files exist in the read-only startup fixture.
-        cpu->last_error = 2;
-        finish(cpu, 1, 0);
+        char path[PATH_MAX];
+        const char* requested = (char*)mem + first;
+        bool ok = resolve_save_path(process, requested, path, sizeof(path)) && unlink(path) == 0;
+        cpu->last_error = ok ? 0 : 2;
+        finish(cpu, 1, ok);
+    } else if (!strcmp(name, "MoveFileA")) {
+        char src[PATH_MAX], dst[PATH_MAX];
+        bool ok = resolve_save_path(process, (char*)mem + first, src, sizeof(src)) &&
+                  resolve_save_path(process, (char*)mem + arg(cpu, 1), dst, sizeof(dst)) &&
+                  rename(src, dst) == 0;
+        cpu->last_error = ok ? 0 : 2;
+        finish(cpu, 2, ok);
+    } else if (!strcmp(name, "CopyFileA")) {
+        char src[PATH_MAX], dst[PATH_MAX];
+        bool ok = false;
+        if (resolve_save_path(process, (char*)mem + first, src, sizeof(src)) &&
+            resolve_save_path(process, (char*)mem + arg(cpu, 1), dst, sizeof(dst))) {
+            FILE* in = fopen(src, "rb");
+            FILE* out = in ? fopen(dst, "wb") : NULL;
+            if (in && out) {
+                uint8_t buf[4096];
+                size_t n;
+                ok = true;
+                while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+                    if (fwrite(buf, 1, n, out) != n) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (in)
+                fclose(in);
+            if (out)
+                fclose(out);
+        }
+        cpu->last_error = ok ? 0 : 2;
+        finish(cpu, 3, ok);
+    } else if (!strcmp(name, "GetFullPathNameA")) {
+        const char* src = (char*)mem + first;
+        uint32_t cap = arg(cpu, 1), dst = arg(cpu, 2), part = arg(cpu, 3);
+        uint32_t len = (uint32_t)strlen(src);
+        if (cap > len) {
+            memcpy(mem + dst, src, len + 1);
+            if (part) {
+                const char* slash = strrchr(src, '\\');
+                const char* slash2 = strrchr(src, '/');
+                if (slash2 > slash)
+                    slash = slash2;
+                mem_wr32(mem, part, slash ? dst + (uint32_t)(slash - src + 1) : dst);
+            }
+        }
+        finish(cpu, 4, len + (cap <= len));
+    } else if (!strcmp(name, "FindFirstFileA")) {
+        const char* req = (char*)mem + first;
+        uint32_t out_addr = arg(cpu, 1);
+        if (getenv("DD2_TRACE_IMPORTS"))
+            fprintf(stderr, "search: %s\n", req);
+        char path[PATH_MAX];
+        if (!resolve_save_path(process, req, path, sizeof(path))) {
+            cpu->last_error = 2;
+            finish(cpu, 2, UINT32_MAX);
+            return true;
+        }
+        char* slash = strrchr(path, '/');
+        if (!slash) {
+            cpu->last_error = 2;
+            finish(cpu, 2, UINT32_MAX);
+            return true;
+        }
+        *slash = '\0';
+        const char* pat = slash + 1;
+        DIR* dirp = opendir(path);
+        if (!dirp) {
+            cpu->last_error = 2;
+            finish(cpu, 2, UINT32_MAX);
+            return true;
+        }
+        for (unsigned i = 0; i < DD2_MAX_FINDS; i++) {
+            if (!process->finds[i].active) {
+                DD2Find* f = &process->finds[i];
+                f->active = true;
+                f->dirp = dirp;
+                snprintf(f->dir, sizeof(f->dir), "%s", path);
+                snprintf(f->pattern, sizeof(f->pattern), "%s", pat);
+                if (find_next_entry(f, mem, out_addr)) {
+                    cpu->last_error = 0;
+                    finish(cpu, 2, FIRST_FIND + i);
+                    return true;
+                }
+                closedir(dirp);
+                f->dirp = NULL;
+                f->active = false;
+                cpu->last_error = 2;
+                finish(cpu, 2, UINT32_MAX);
+                return true;
+            }
+        }
+        closedir(dirp);
+        cpu->last_error = 4;
+        finish(cpu, 2, UINT32_MAX);
+    } else if (!strcmp(name, "FindNextFileA")) {
+        uint32_t fi = first - FIRST_FIND;
+        bool ok = fi < DD2_MAX_FINDS && find_next_entry(&process->finds[fi], mem, arg(cpu, 1));
+        cpu->last_error = ok ? 0 : 18; // ERROR_NO_MORE_FILES
+        finish(cpu, 2, ok);
+    } else if (!strcmp(name, "FindClose")) {
+        uint32_t fi = first - FIRST_FIND;
+        if (fi < DD2_MAX_FINDS && process->finds[fi].active) {
+            if (process->finds[fi].dirp)
+                closedir((DIR*)process->finds[fi].dirp);
+            process->finds[fi].dirp = NULL;
+            process->finds[fi].active = false;
+            finish(cpu, 1, 1);
+        } else {
+            finish(cpu, 1, 0);
+        }
     } else if (!strcmp(name, "CreateFileA")) {
         finish(cpu, 7, open_file(process, (char*)mem + first, arg(cpu, 1), arg(cpu, 4)));
     } else if (!strcmp(name, "GetFileType")) {
-        finish(cpu, 1, file ? 1 : 0);
-    } else if (!strcmp(name, "CloseHandle") && file) {
+        finish(cpu, 1, handle ? 1 : 0);
+    } else if (!strcmp(name, "CloseHandle") && handle) {
         process->files[index] = NULL;
-        finish(cpu, 1, fclose(file) == 0);
+        process->file_kind[index] = DD2_FILE_NONE;
+        if (kind == DD2_FILE_ASSET_CUSTOM) {
+            process->asset_ops->close(handle);
+            finish(cpu, 1, 1);
+        } else {
+            finish(cpu, 1, fclose((FILE*)handle) == 0);
+        }
     } else if (!strcmp(name, "ReadFile") || !strcmp(name, "WriteFile")) {
         uint32_t addr = arg(cpu, 1), length = arg(cpu, 2), count = arg(cpu, 3);
         bool writing = name[0] == 'W';
         size_t done = 0;
-        if (file && !writing) {
-            done = fread(mem + addr, 1, length, file);
-            if (!process->is_log[index])
+        bool ok = false;
+        if (handle && !writing) {
+            if (kind == DD2_FILE_ASSET_CUSTOM) {
+                done = process->asset_ops->read(handle, mem + addr, length);
                 process->asset_bytes += done;
-        } else if (file && process->is_log[index]) {
-            done = fwrite(mem + addr, 1, length, file);
-            if (getenv("DD2_TRACE_IMPORTS"))
+                ok = true;
+            } else {
+                done = fread(mem + addr, 1, length, (FILE*)handle);
+                if (kind == DD2_FILE_ASSET_STDIO)
+                    process->asset_bytes += done;
+                ok = !ferror((FILE*)handle);
+            }
+        } else if (handle && writing && (kind == DD2_FILE_LOG || kind == DD2_FILE_SAVE)) {
+            done = fwrite(mem + addr, 1, length, (FILE*)handle);
+            if (kind == DD2_FILE_LOG && getenv("DD2_TRACE_IMPORTS"))
                 fwrite(mem + addr, 1, done, stderr);
+            ok = !ferror((FILE*)handle) && done == length;
         }
         if (count)
-            mem_wr32(mem, count, done);
-        finish(cpu, 5, file && !ferror(file) && (!writing || done == length));
-    } else if (!strcmp(name, "SetFilePointer") && file) {
+            mem_wr32(mem, count, (uint32_t)done);
+        finish(cpu, 5, ok);
+    } else if (!strcmp(name, "SetFilePointer") && handle) {
         uint32_t whence = arg(cpu, 3);
-        int error = whence > 2 || fseek(file, (int32_t)arg(cpu, 1), whence);
+        int32_t dist = (int32_t)arg(cpu, 1);
+        int64_t pos = -1;
+        if (whence <= 2) {
+            if (kind == DD2_FILE_ASSET_CUSTOM) {
+                pos = process->asset_ops->seek(handle, dist, (int)whence);
+            } else if (fseek((FILE*)handle, dist, (int)whence) == 0) {
+                pos = ftell((FILE*)handle);
+            }
+        }
         if (arg(cpu, 2))
             mem_wr32(mem, arg(cpu, 2), 0);
-        finish(cpu, 4, error ? UINT32_MAX : (uint32_t)ftell(file));
-    } else if (!strcmp(name, "GetFileSize") && file) {
-        long position = ftell(file);
-        fseek(file, 0, SEEK_END);
-        long size = ftell(file);
-        fseek(file, position, SEEK_SET);
+        finish(cpu, 4, pos < 0 ? UINT32_MAX : (uint32_t)pos);
+    } else if (!strcmp(name, "SetEndOfFile") && handle && kind == DD2_FILE_SAVE) {
+        FILE* f = (FILE*)handle;
+        fflush(f);
+        long pos = ftell(f);
+        bool ok = pos >= 0 && ftruncate(fileno(f), pos) == 0;
+        finish(cpu, 1, ok);
+    } else if (!strcmp(name, "GetFileSize") && handle) {
+        int64_t size = 0;
+        if (kind == DD2_FILE_ASSET_CUSTOM) {
+            size = process->asset_ops->size(handle);
+        } else {
+            FILE* f = (FILE*)handle;
+            long position = ftell(f);
+            fseek(f, 0, SEEK_END);
+            size = ftell(f);
+            fseek(f, position, SEEK_SET);
+        }
         if (arg(cpu, 1))
             mem_wr32(mem, arg(cpu, 1), 0);
         finish(cpu, 2, (uint32_t)size);
-    } else if (!strcmp(name, "FlushFileBuffers") && file) {
-        finish(cpu, 1, !fflush(file));
+    } else if (!strcmp(name, "FlushFileBuffers") && handle) {
+        if (kind == DD2_FILE_ASSET_CUSTOM)
+            finish(cpu, 1, 1);
+        else
+            finish(cpu, 1, !fflush((FILE*)handle));
     } else
         return false;
     return true;

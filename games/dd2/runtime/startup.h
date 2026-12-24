@@ -2,6 +2,8 @@
 #include "recomp_runtime.h"
 #include <stdio.h>
 #define DD2_MAX_FILES 64
+#define DD2_MAX_FINDS 16
+#define DD2_MSG_CAP 256
 
 #define DD2_MAX_SURFACES 1024
 typedef struct {
@@ -11,8 +13,41 @@ typedef struct {
     uint8_t private_key[16], private_data[20];
 } Surface;
 
-// One process and its main thread for the host initialization test.
 typedef struct {
+    uint32_t hwnd, message, wparam, lparam, time;
+    int32_t x, y;
+} DD2Msg;
+
+typedef struct {
+    bool active;
+    char dir[1024];
+    char pattern[256];
+    void* dirp;
+} DD2Find;
+
+// Optional host-provided asset reader (used on Android via AAssetManager).
+typedef struct DD2AssetOps {
+    void* userdata;
+    void* (*open)(void* userdata, const char* rel_path);
+    size_t (*read)(void* handle, void* dst, size_t bytes);
+    int64_t (*seek)(void* handle, int64_t offset, int whence);
+    int64_t (*tell)(void* handle);
+    int64_t (*size)(void* handle);
+    void (*close)(void* handle);
+    // Returns 0 if missing, 1 if regular file, 2 if directory.
+    int (*stat)(void* userdata, const char* rel_path);
+} DD2AssetOps;
+
+typedef enum {
+    DD2_FILE_NONE = 0,
+    DD2_FILE_ASSET_STDIO,
+    DD2_FILE_ASSET_CUSTOM,
+    DD2_FILE_SAVE,
+    DD2_FILE_LOG,
+} DD2FileKind;
+
+// One process and its main thread.
+typedef struct DD2Process {
     CpuContext cpu;
     struct {
         uint32_t refs, entries;
@@ -29,8 +64,11 @@ typedef struct {
     float material[17];
     bool scene_active;
     const char* assets;
-    FILE* files[DD2_MAX_FILES];
-    bool is_log[DD2_MAX_FILES];
+    const char* save_dir;
+    const DD2AssetOps* asset_ops;
+    void* files[DD2_MAX_FILES];
+    DD2FileKind file_kind[DD2_MAX_FILES];
+    DD2Find finds[DD2_MAX_FINDS];
     uint64_t asset_bytes;
     uint32_t tls[64];
     uint64_t tls_used;
@@ -49,6 +87,22 @@ typedef struct {
     uint32_t width, height;
     bool window_created;
     uint32_t unhandled_filter;
+
+    // Interactive Win32 message queue & input state
+    DD2Msg msgs[DD2_MSG_CAP];
+    uint32_t msg_head, msg_tail, msg_count;
+    int32_t mouse_x, mouse_y;
+    uint32_t mouse_buttons;
+    uint8_t key_state[256];
+    bool quit_posted;
+    bool hide_cursor;
+    bool audio_enabled;
+    void* audio_state;
+    uint32_t last_audio_tick_ms;
+    bool in_audio_tick;
+    uint32_t sleep_ms_cap;
+    uint64_t time_offset_ms;
+    void* host_userdata;
 } DD2Process;
 
 static inline uint32_t arg(CpuContext* cpu, unsigned index) {
@@ -61,8 +115,19 @@ static inline void finish(CpuContext* cpu, unsigned count, uint32_t value) {
 }
 
 bool dd2_file_call(DD2Process* process, const char* name);
+void dd2_files_close_all(DD2Process* process);
 void dd2_user32(DD2Process* process, uint32_t slot, const char* name);
 void dd2_create_display(DD2Process* process);
 void dd2_display_init(DD2Process* process);
-
 void dd2_present(DD2Process* process, const Surface* surface);
+void dd2_idle(DD2Process* process);
+const Surface* dd2_primary_surface(DD2Process* process);
+
+// Message queue helpers (called by host tests or Android JNI)
+bool dd2_post_msg(DD2Process* process, uint32_t message, uint32_t wparam, uint32_t lparam, int32_t x, int32_t y);
+void dd2_post_mouse_move(DD2Process* process, int32_t x, int32_t y);
+void dd2_post_mouse_button(DD2Process* process, int button, bool down, int32_t x, int32_t y);
+void dd2_post_key(DD2Process* process, uint32_t vk, bool down);
+void dd2_post_char(DD2Process* process, uint32_t ch);
+void dd2_post_quit(DD2Process* process, uint32_t code);
+uint32_t dd2_now_ms(void);
