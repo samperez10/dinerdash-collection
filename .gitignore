@@ -8,3 +8,4 @@ __pycache__/
 *.p12
 *.jks
 /signing/
+/games/dd2/generated/

@@ -39,3 +39,22 @@ Both entry points and all required function addresses appeared in the diagnostic
 Use the independent DD2 import map and local lifter as the starting point. Compare against the pinned kit for module loading, DirectDraw 7 and DirectSound ordinal 1. Treat the Eurocondes DD2 project as a local reference. Its [license](https://github.com/eurocondes/dinerdash2-recomp/blob/main/LICENSE.md) restricts third-party redistribution of game-bearing outputs. Its macOS host uses AppKit, Metal and AudioToolbox. The kit's optional FFmpeg build targets Android API 29 while the collection supports API 24.
 
 Keep the EXE and DLL dispatch tables separate, bind the two data addresses directly, and test startup at the local PFLib entry 0x1009f226. Validate internal transfers and SIMD reachability before trusting a generated build. The reference edition has a different PFLib layout. Its addresses, game hooks and audio patches are edition-specific.
+
+## M1 host build
+
+Run from games/dd2 on a little-endian host with a C11 compiler, CMake, Ninja and Python 3.11 or later. The test harness links all generated translation units. It uses the two staged guest memory images and calls PFLib through DD2's actual imports.
+
+```sh
+python3 -m pip install -r requirements.txt
+game='../../../diner dash/games/Diner Dash 2/gamefiles'
+python3 tools/lift.py "$game" -o generated
+python3 tools/check_bindings.py "$game" --dispatch generated/dll/recomp_dispatch.c
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j3
+ctest --test-dir build --output-on-failure
+python3 tests/compare_simd.py generated
+```
+
+The DD2 lifter and scalar helpers derive from chromadrome-android commit cc756d7. Discovery includes every imported PFLib code target. Each module has its own import wrappers, dispatch table and mapped image. The host initializes the Windows import slots with their own addresses so that indirect calls enter the corresponding wrapper. Unknown operations fail the test.
+
+The SIMD differential check compiles the emitted statements with the host compiler, executes one instruction at a time in Unicorn, and compares general registers, flags, XMM lanes and scratch memory. Its three input sets cover the pinned build's vector sites. Floating-point exception flags, extended x87 precision and instruction history remain outside its coverage.
