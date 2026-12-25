@@ -17,6 +17,8 @@ bool pg50_is_worker_active(DD2Process* process);
 void pg50_worker_yield(DD2Process* process);
 void pg50_tick_workers(DD2Process* process);
 uint32_t pg50_current_tid(DD2Process* process);
+int pg50_active_fiber_index(DD2Process* process);
+void pg50_abort_to_main(DD2Process* process, int code);
 void pg50_fibers_destroy(DD2Process* process);
 
 // Direct3D 9 2D software renderer — d3d9.c

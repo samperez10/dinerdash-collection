@@ -216,15 +216,20 @@ static bool mkdir_recursive(const char* path) {
     char tmp[PATH_MAX];
     if (snprintf(tmp, sizeof(tmp), "%s", path) >= PATH_MAX)
         return false;
+    struct stat st;
+    if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode))
+        return true;
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST && errno != EACCES && errno != EROFS)
                 return false;
             *p = '/';
         }
     }
-    return mkdir(tmp, 0755) == 0 || errno == EEXIST;
+    if (mkdir(tmp, 0755) == 0 || errno == EEXIST)
+        return true;
+    return stat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 // Case-insensitive Windows wildcard match (* and ?; *.* matches everything).
@@ -600,17 +605,20 @@ bool dd2_file_call(DD2Process* process, const char* name) {
 
     if (!strcmp(name, "GetFileAttributesA")) {
         const char* requested = (char*)mem + first;
-        char path[PATH_MAX], rel[PATH_MAX];
+        char path[PATH_MAX], rel[PATH_MAX], alt[PATH_MAX];
         struct stat st;
         if (!strcasecmp(requested, "C:\\DD2") || !strcasecmp(requested, "C:\\DD2\\") ||
             !strcasecmp(requested, "C:\\DD2\\assets") || !strcasecmp(requested, "C:\\DD3") ||
             !strcasecmp(requested, "C:\\DD3\\") || !strcasecmp(requested, "C:\\DD3\\assets") ||
-            !strcasecmp(requested, "assets")) {
+            !strcasecmp(requested, "C:\\DD4") || !strcasecmp(requested, "C:\\DD4\\") ||
+            !strcasecmp(requested, "C:\\DD4\\assets") || !strcasecmp(requested, "assets")) {
             finish(cpu, 1, 16);
         } else if (resolve_save_path(process, requested, path, sizeof(path)) && !stat(path, &st)) {
             finish(cpu, 1, S_ISDIR(st.st_mode) ? 16 : 128);
         } else if (process->asset_ops && extract_asset_rel(requested, rel, sizeof(rel))) {
             int st_res = process->asset_ops->stat(process->asset_ops->userdata, rel);
+            if (!st_res && dedup_asset_rel(rel, alt, sizeof(alt)))
+                st_res = process->asset_ops->stat(process->asset_ops->userdata, alt);
             if (st_res == 2)
                 finish(cpu, 1, 16);
             else if (st_res == 1)

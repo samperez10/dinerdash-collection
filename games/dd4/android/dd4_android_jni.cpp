@@ -18,10 +18,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <pthread.h>
 #include <setjmp.h>
 #include <string>
 #include <thread>
@@ -273,17 +275,26 @@ struct GlesPresenter {
 
 struct DD4Bridge {
     std::mutex mu;
+    std::mutex presentMu;
+    std::condition_variable presentCv;
     std::mutex audioMu;
     jobject assetMgrGlobalRef = nullptr;
     AAssetManager* assetMgr = nullptr;
     std::string saveDir;
     std::string lastError;
+
+    // Owned by presentMu; consumed exclusively by presenterThread (single EGL owner).
     ANativeWindow* pendingWindow = nullptr;
     bool surfaceDirty = false;
     bool surfaceDestroyed = false;
     bool redrawNeeded = false;
+    bool presenterStop = false;
     int surfW = 1, surfH = 1;
+    int cachedVpX = 0, cachedVpY = 0, cachedVpW = 1, cachedVpH = 1;
     bool aspectFill = true;
+    std::vector<uint8_t> stagingFrame;
+    uint64_t frameSeq = 0;
+
     bool hideCursor = true;
 
     std::atomic<uint64_t> activeSessionId{0};
@@ -293,15 +304,15 @@ struct DD4Bridge {
     std::atomic<bool> quitRequested{false};
     std::atomic<int> uiStateMask{0};
     std::atomic<uint64_t> frames{0};
-    std::thread gameThread;
+    pthread_t gamePthread{};
+    bool gameThreadStarted = false;
+    std::thread presenterThread;
 
     std::deque<InputEv> events;
-    std::vector<uint8_t> lastFrame;
     DD2Rect tfRects[DD2_MAX_TEXTFIELDS]{};
     uint32_t tfCount = 0;
     std::chrono::steady_clock::time_point quitPostedAt{};
     bool quitTimerArmed = false;
-    GlesPresenter presenter;
 
     DD2Process* activeProcess = nullptr;
     ma_device* audioDev = nullptr;
@@ -311,6 +322,105 @@ struct DD4Bridge {
 DD4Bridge& bridge() {
     static DD4Bridge b;
     return b;
+}
+
+void presenterThreadMain() {
+    auto& b = bridge();
+    GlesPresenter presenter;
+    ANativeWindow* activeWindow = nullptr;
+    std::vector<uint8_t> localFrame;
+    uint64_t lastPresentedSeq = 0;
+
+    for (;;) {
+        bool doDestroy = false;
+        bool doInit = false;
+        bool doPresent = false;
+        ANativeWindow* nextWin = nullptr;
+        int w = 1, h = 1;
+        bool fill = true;
+
+        {
+            std::unique_lock<std::mutex> lk(b.presentMu);
+            b.presentCv.wait(lk, [&]() {
+                return b.presenterStop || b.surfaceDestroyed || b.surfaceDirty ||
+                       (b.frameSeq != lastPresentedSeq && !b.stagingFrame.empty()) ||
+                       (b.redrawNeeded && !b.stagingFrame.empty());
+            });
+            if (b.presenterStop)
+                break;
+
+            w = b.surfW;
+            h = b.surfH;
+            fill = b.aspectFill;
+
+            if (b.surfaceDestroyed) {
+                doDestroy = true;
+                b.surfaceDestroyed = false;
+            }
+            if (b.surfaceDirty && b.pendingWindow) {
+                doInit = true;
+                nextWin = b.pendingWindow;
+                ANativeWindow_acquire(nextWin);
+                b.surfaceDirty = false;
+            }
+            if ((b.frameSeq != lastPresentedSeq || b.redrawNeeded) && !b.stagingFrame.empty()) {
+                localFrame = b.stagingFrame;
+                lastPresentedSeq = b.frameSeq;
+                b.redrawNeeded = false;
+                doPresent = true;
+            }
+        }
+
+        if (doDestroy) {
+            presenter.destroySurface();
+            if (activeWindow) {
+                ANativeWindow_release(activeWindow);
+                activeWindow = nullptr;
+            }
+        }
+        if (doInit && nextWin) {
+            presenter.destroySurface();
+            if (activeWindow) {
+                ANativeWindow_release(activeWindow);
+                activeWindow = nullptr;
+            }
+            activeWindow = nextWin;
+            if (!presenter.initSurface(activeWindow, w, h, fill)) {
+                LOGE("DD4 GlesPresenter::initSurface failed (%dx%d)", w, h);
+            }
+            std::lock_guard<std::mutex> lk(b.presentMu);
+            b.cachedVpX = presenter.vpX;
+            b.cachedVpY = presenter.vpY;
+            b.cachedVpW = presenter.vpW;
+            b.cachedVpH = presenter.vpH;
+        }
+        if (doPresent && !localFrame.empty()) {
+            presenter.resize(w, h, fill);
+            presenter.presentPixels(localFrame.data());
+            std::lock_guard<std::mutex> lk(b.presentMu);
+            b.cachedVpX = presenter.vpX;
+            b.cachedVpY = presenter.vpY;
+            b.cachedVpW = presenter.vpW;
+            b.cachedVpH = presenter.vpH;
+        }
+    }
+
+    presenter.destroySurface();
+    if (activeWindow) {
+        ANativeWindow_release(activeWindow);
+        activeWindow = nullptr;
+    }
+}
+
+void stopPresenterThread(DD4Bridge& b) {
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        b.presenterStop = true;
+    }
+    b.presentCv.notify_all();
+    if (b.presenterThread.joinable()) {
+        b.presenterThread.join();
+    }
 }
 
 void audioCallback(ma_device* pDevice, void* pOutput, const void* /*pInput*/, ma_uint32 frameCount) {
@@ -374,18 +484,19 @@ std::string normalizeRelKey(const std::string& raw) {
     }
     while (!s.empty() && s.front() == '/') s.erase(s.begin());
     while (!s.empty() && s.back() == '/') s.pop_back();
-    // Collapse any duplicate slashes
+    // Collapse duplicate slashes and "/./" segments
     std::string clean;
     clean.reserve(s.size());
-    bool prevSlash = false;
-    for (char c : s) {
-        if (c == '/') {
-            if (!prevSlash) clean.push_back(c);
-            prevSlash = true;
-        } else {
-            clean.push_back(c);
-            prevSlash = false;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find('/', i);
+        if (j == std::string::npos) j = s.size();
+        size_t len = j - i;
+        if (len > 0 && !(len == 1 && s[i] == '.')) {
+            if (!clean.empty()) clean.push_back('/');
+            clean.append(s, i, len);
         }
+        i = j + 1;
     }
     return clean;
 }
@@ -487,8 +598,15 @@ void* androidAssetOpen(void* userdata, const char* relPath) {
 }
 
 size_t androidAssetRead(void* handle, void* dst, size_t bytes) {
-    int n = AAsset_read(static_cast<AAsset*>(handle), dst, bytes);
-    return n > 0 ? static_cast<size_t>(n) : 0;
+    auto* a = static_cast<AAsset*>(handle);
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t total = 0;
+    while (total < bytes) {
+        int n = AAsset_read(a, out + total, bytes - total);
+        if (n <= 0) break;
+        total += static_cast<size_t>(n);
+    }
+    return total;
 }
 
 int64_t androidAssetSeek(void* handle, int64_t offset, int whence) {
@@ -615,33 +733,13 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
         } else if (process->exit_jump && b.quitTimerArmed) {
             auto elapsed = std::chrono::steady_clock::now() - b.quitPostedAt;
             if (elapsed >= std::chrono::milliseconds(500)) {
-                longjmp(*process->exit_jump, 1);
+                pg50_abort_to_main(process, 1);
             }
         }
     }
 
     while (b.paused.load(std::memory_order_acquire) && !b.stopRequested.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    }
-
-    bool didRedraw = false;
-    {
-        std::lock_guard<std::mutex> lk(b.mu);
-        if (b.surfaceDestroyed) {
-            b.presenter.destroySurface();
-            b.surfaceDestroyed = false;
-        }
-        if (b.surfaceDirty && b.pendingWindow) {
-            b.presenter.initSurface(b.pendingWindow, b.surfW, b.surfH, b.aspectFill);
-            b.surfaceDirty = false;
-            b.redrawNeeded = true;
-        }
-        if (b.redrawNeeded && !b.lastFrame.empty()) {
-            b.presenter.resize(b.surfW, b.surfH, b.aspectFill);
-            b.presenter.presentPixels(b.lastFrame.data());
-            b.redrawNeeded = false;
-            didRedraw = true;
-        }
     }
 
     // Drain Android input queue with 1-frame tap pacing so quick taps register reliably.
@@ -699,7 +797,7 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
         }
     }
 
-    if (allowSleep && process->msg_count == 0 && !didRedraw) {
+    if (allowSleep && process->msg_count == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
 }
@@ -777,7 +875,6 @@ void gameThreadMain(uint64_t mySessionId) {
     strcpy(reinterpret_cast<char*>(arena + 0x60000u), "C:\\DD4\\dinerdash4.exe");
 
     b.activeProcess = proc;
-    b.lastFrame.clear();
     b.quitTimerArmed = false;
     b.uiStateMask.store(0, std::memory_order_release);
     {
@@ -804,22 +901,31 @@ void gameThreadMain(uint64_t mySessionId) {
     free(proc);
     munmap(arena, arenaSize);
 
-    {
-        std::lock_guard<std::mutex> lk(b.mu);
-        b.presenter.destroySurface();
-        if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+    if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+        {
+            std::lock_guard<std::mutex> lk(b.mu);
             b.tfCount = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(b.presentMu);
+            b.surfaceDestroyed = true;
+            b.surfaceDirty = false;
             if (b.pendingWindow) {
                 ANativeWindow_release(b.pendingWindow);
                 b.pendingWindow = nullptr;
             }
         }
-    }
-    if (b.activeSessionId.load(std::memory_order_acquire) == mySessionId) {
+        b.presentCv.notify_all();
         b.uiStateMask.store(0, std::memory_order_release);
         b.quitRequested.store(true, std::memory_order_release);
     }
     b.running.store(false, std::memory_order_release);
+}
+
+void* gameThreadTrampoline(void* arg) {
+    uint64_t sid = reinterpret_cast<uintptr_t>(arg);
+    gameThreadMain(sid);
+    return nullptr;
 }
 
 } // namespace
@@ -838,7 +944,7 @@ void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
     auto* proc = reinterpret_cast<DD2Process*>(ctx);
     b.quitRequested.store(true, std::memory_order_release);
     if (proc && proc->exit_jump)
-        longjmp(*proc->exit_jump, 2);
+        pg50_abort_to_main(proc, 2);
 }
 
 void recomp_cpuid(CpuContext* ctx) {
@@ -877,19 +983,13 @@ void dd2_present(DD2Process* process, const Surface* surface) {
         if (b.tfCount > 0) {
             std::memcpy(b.tfRects, process->tf_rects, b.tfCount * sizeof(DD2Rect));
         }
-        if (b.surfaceDestroyed) {
-            b.presenter.destroySurface();
-            b.surfaceDestroyed = false;
-        }
-        if (b.surfaceDirty && b.pendingWindow) {
-            b.presenter.initSurface(b.pendingWindow, b.surfW, b.surfH, b.aspectFill);
-            b.surfaceDirty = false;
-        }
-        b.lastFrame.assign(src, src + bytes);
-        b.presenter.resize(b.surfW, b.surfH, b.aspectFill);
-        b.presenter.presentPixels(b.lastFrame.data());
-        b.redrawNeeded = false;
     }
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        b.stagingFrame.assign(src, src + bytes);
+        b.frameSeq++;
+    }
+    b.presentCv.notify_one();
     b.frames.fetch_add(1, std::memory_order_relaxed);
     pumpInputAndSurface(process, false);
 }
@@ -906,9 +1006,11 @@ JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD4Activity_nativeStartGam
 
     b.stopRequested.store(true, std::memory_order_release);
     b.paused.store(false, std::memory_order_release);
-    if (b.gameThread.joinable()) {
-        b.gameThread.join();
+    if (b.gameThreadStarted) {
+        pthread_join(b.gamePthread, nullptr);
+        b.gameThreadStarted = false;
     }
+    stopPresenterThread(b);
 
     ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
     const char* saveChars = env->GetStringUTFChars(saveDir, nullptr);
@@ -922,6 +1024,12 @@ JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD4Activity_nativeStartGam
         b.assetMgr = AAssetManager_fromJava(env, b.assetMgrGlobalRef);
         b.saveDir = saveChars ? saveChars : "";
         b.lastError.clear();
+        b.hideCursor = hideCursor == JNI_TRUE;
+        b.events.clear();
+        b.tfCount = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
         if (b.pendingWindow) {
             ANativeWindow_release(b.pendingWindow);
             b.pendingWindow = nullptr;
@@ -930,13 +1038,16 @@ JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD4Activity_nativeStartGam
         b.surfW = std::max(1, static_cast<int>(surfW));
         b.surfH = std::max(1, static_cast<int>(surfH));
         b.aspectFill = aspectFill == JNI_TRUE;
-        b.hideCursor = hideCursor == JNI_TRUE;
         b.surfaceDirty = (win != nullptr);
         b.surfaceDestroyed = false;
-        b.events.clear();
-        b.lastFrame.clear();
-        b.tfCount = 0;
         b.redrawNeeded = false;
+        b.presenterStop = false;
+        b.stagingFrame.clear();
+        b.frameSeq = 0;
+        b.cachedVpX = 0;
+        b.cachedVpY = 0;
+        b.cachedVpW = b.surfW;
+        b.cachedVpH = b.surfH;
     }
     if (saveChars) env->ReleaseStringUTFChars(saveDir, saveChars);
 
@@ -946,7 +1057,23 @@ JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD4Activity_nativeStartGam
     b.uiStateMask.store(0, std::memory_order_release);
     b.frames.store(0, std::memory_order_release);
     b.running.store(true, std::memory_order_release);
-    b.gameThread = std::thread(gameThreadMain, newSession);
+
+    b.presenterThread = std::thread(presenterThreadMain);
+    b.presentCv.notify_all();
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    int rc = pthread_create(&b.gamePthread, &attr, gameThreadTrampoline,
+                            reinterpret_cast<void*>(static_cast<uintptr_t>(newSession)));
+    pthread_attr_destroy(&attr);
+    if (rc == 0) {
+        b.gameThreadStarted = true;
+    } else {
+        LOGE("pthread_create for DD4 game thread failed: %d", rc);
+        b.running.store(false, std::memory_order_release);
+        b.quitRequested.store(true, std::memory_order_release);
+    }
     return static_cast<jlong>(newSession);
 }
 
@@ -955,38 +1082,46 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSurfaceCr
     auto& b = bridge();
     if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
-    std::lock_guard<std::mutex> lk(b.mu);
-    if (b.pendingWindow) ANativeWindow_release(b.pendingWindow);
-    b.pendingWindow = win;
-    b.surfW = std::max(1, static_cast<int>(width));
-    b.surfH = std::max(1, static_cast<int>(height));
-    b.surfaceDirty = true;
-    b.surfaceDestroyed = false;
-    b.redrawNeeded = true;
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        if (b.pendingWindow) ANativeWindow_release(b.pendingWindow);
+        b.pendingWindow = win;
+        b.surfW = std::max(1, static_cast<int>(width));
+        b.surfH = std::max(1, static_cast<int>(height));
+        b.surfaceDirty = true;
+        b.surfaceDestroyed = false;
+        b.redrawNeeded = true;
+    }
+    b.presentCv.notify_all();
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSurfaceChanged(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint width, jint height) {
     auto& b = bridge();
     if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(b.mu);
-    b.surfW = std::max(1, static_cast<int>(width));
-    b.surfH = std::max(1, static_cast<int>(height));
-    b.presenter.resize(b.surfW, b.surfH, b.aspectFill);
-    b.redrawNeeded = true;
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        b.surfW = std::max(1, static_cast<int>(width));
+        b.surfH = std::max(1, static_cast<int>(height));
+        b.redrawNeeded = true;
+    }
+    b.presentCv.notify_all();
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSurfaceDestroyed(
     JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId) {
     auto& b = bridge();
     if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(b.mu);
-    b.surfaceDestroyed = true;
-    b.surfaceDirty = false;
-    if (b.pendingWindow) {
-        ANativeWindow_release(b.pendingWindow);
-        b.pendingWindow = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        b.surfaceDestroyed = true;
+        b.surfaceDirty = false;
+        if (b.pendingWindow) {
+            ANativeWindow_release(b.pendingWindow);
+            b.pendingWindow = nullptr;
+        }
     }
+    b.presentCv.notify_all();
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetPaused(
@@ -1007,10 +1142,12 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetAspect
     JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jboolean fill) {
     auto& b = bridge();
     if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(b.mu);
-    b.aspectFill = (fill == JNI_TRUE);
-    b.presenter.resize(b.surfW, b.surfH, b.aspectFill);
-    b.redrawNeeded = true;
+    {
+        std::lock_guard<std::mutex> lk(b.presentMu);
+        b.aspectFill = (fill == JNI_TRUE);
+        b.redrawNeeded = true;
+    }
+    b.presentCv.notify_all();
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetHideCursor(
@@ -1025,8 +1162,14 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetHideCu
 JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD4Activity_nativeMapTouch(
     JNIEnv* /*env*/, jobject /*thiz*/, jfloat sx, jfloat sy) {
     auto& b = bridge();
-    std::lock_guard<std::mutex> lk(b.mu);
-    return b.presenter.mapTouch(sx, sy);
+    std::lock_guard<std::mutex> lk(b.presentMu);
+    if (b.cachedVpW <= 0 || b.cachedVpH <= 0) return -1;
+    float topY = static_cast<float>(b.surfH - (b.cachedVpY + b.cachedVpH));
+    float gx = (sx - static_cast<float>(b.cachedVpX)) * static_cast<float>(kGameW) / static_cast<float>(b.cachedVpW);
+    float gy = (sy - topY) * static_cast<float>(kGameH) / static_cast<float>(b.cachedVpH);
+    int ix = std::clamp(static_cast<int>(gx), 0, kGameW - 1);
+    int iy = std::clamp(static_cast<int>(gy), 0, kGameH - 1);
+    return (ix << 16) | iy;
 }
 
 JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSendMouseMove(
@@ -1059,9 +1202,11 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeRequestQu
     if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
     b.stopRequested.store(true, std::memory_order_release);
     b.paused.store(false, std::memory_order_release);
-    if (b.gameThread.joinable()) {
-        b.gameThread.join();
+    if (b.gameThreadStarted) {
+        pthread_join(b.gamePthread, nullptr);
+        b.gameThreadStarted = false;
     }
+    stopPresenterThread(b);
 }
 
 JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD4Activity_nativeGetUiStateMask(

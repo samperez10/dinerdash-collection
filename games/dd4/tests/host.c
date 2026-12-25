@@ -104,6 +104,13 @@ void dd2_create_display(DD2Process* process) {
 
 void dd2_present(DD2Process* process, const Surface* surface) {
     static bool loading_seen = false;
+    static int last_present_fiber = -1;
+    int cur_fiber = pg50_active_fiber_index(process);
+    if (cur_fiber != last_present_fiber) {
+        printf("DD4 Present() switched to fiber %d (frame %u)\n", cur_fiber, presented + 1);
+        fflush(stdout);
+        last_present_fiber = cur_fiber;
+    }
     CHECK(surface->width == 800 && surface->height == 600);
     uint8_t* mem = process->cpu.mem;
     presented++;
@@ -146,7 +153,7 @@ void dd2_present(DD2Process* process, const Surface* surface) {
         menu_hash = frame_hash(mem, surface);
         if (run_mode == 2) {
             puts("DD4 display test passed.");
-            longjmp(display_reached, 1);
+            pg50_abort_to_main(process, 1);
         }
     }
 }
@@ -195,7 +202,7 @@ void dd2_idle(DD2Process* process) {
             CHECK(refill_nonzero > 40000 && refill_peak > 1000);
             CHECK(muted_nonzero == 0 && muted_peak == 0);
             puts("DD4 DirectSound 8 audio streaming and mixer test passed.");
-            longjmp(display_reached, 1);
+            pg50_abort_to_main(process, 1);
         }
         return;
     }

@@ -145,7 +145,10 @@ class DD4Activity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        saveDir = File(filesDir, "dd4_save").apply { mkdirs() }
+        saveDir = File(filesDir, "dd4_save").apply {
+            mkdirs()
+            File(this, "playfirst/dinerdashhometownhero").mkdirs()
+        }
         loadPrefs()
 
         rootFrame = FrameLayout(this)

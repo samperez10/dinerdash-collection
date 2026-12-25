@@ -33,6 +33,8 @@ typedef struct PG50Fiber {
 typedef struct PG50FiberManager {
     pthread_mutex_t lock;
     int active_idx;
+    int worker_caller_idx;
+    int abort_code;
     bool in_worker_tick;
     PG50Fiber fibers[PG50_MAX_FIBERS];
 } PG50FiberManager;
@@ -79,15 +81,18 @@ static void* fiber_thread_entry(void* argp) {
         recomp_dispatch(&process->cpu, f->start_va);
     }
 
-    // If a cooperative worker returned normally, hand control back to main fiber.
+    // If a cooperative worker returned normally, hand control back to its caller fiber.
     pthread_mutex_lock(&mgr->lock);
     f->exited = true;
-    if (mgr->active_idx == f->index && mgr->fibers[0].active) {
+    int ret_idx = (f->is_worker && mgr->worker_caller_idx >= 0 && mgr->fibers[mgr->worker_caller_idx].active)
+                      ? mgr->worker_caller_idx
+                      : 0;
+    if (mgr->active_idx == f->index && mgr->fibers[ret_idx].active) {
         f->ctx = process->cpu;
-        process->cpu = mgr->fibers[0].ctx;
-        mem_wr32(process->cpu.mem, process->cpu.teb_self + 0x10u, mgr->fibers[0].handle);
-        mgr->active_idx = 0;
-        pthread_cond_signal(&mgr->fibers[0].cond);
+        process->cpu = mgr->fibers[ret_idx].ctx;
+        mem_wr32(process->cpu.mem, process->cpu.teb_self + 0x10u, mgr->fibers[ret_idx].handle);
+        mgr->active_idx = ret_idx;
+        pthread_cond_signal(&mgr->fibers[ret_idx].cond);
     }
     pthread_mutex_unlock(&mgr->lock);
     return NULL;
@@ -172,7 +177,7 @@ static uint32_t create_fiber_internal(DD2Process* process, uint32_t stack_size, 
     pthread_cond_init(&f->cond, NULL);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+    pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
     int rc = pthread_create(&f->thread, &attr, fiber_thread_entry, f);
     pthread_attr_destroy(&attr);
     if (rc != 0) {
@@ -213,12 +218,50 @@ uint32_t pg50_current_tid(DD2Process* process) {
     return 1u;
 }
 
+int pg50_active_fiber_index(DD2Process* process) {
+    PG50State* st = (PG50State*)process->pg50_state;
+    if (!st || !st->fibers) return 0;
+    PG50FiberManager* mgr = (PG50FiberManager*)st->fibers;
+    return mgr->active_idx >= 0 ? mgr->active_idx : 0;
+}
+
+void pg50_abort_to_main(DD2Process* process, int code) {
+    if (!process || !process->exit_jump)
+        return;
+    if (!code) code = 1;
+    PG50State* st = (PG50State*)process->pg50_state;
+    if (!st || !st->fibers) {
+        longjmp(*process->exit_jump, code);
+    }
+    PG50FiberManager* mgr = (PG50FiberManager*)st->fibers;
+    pthread_mutex_lock(&mgr->lock);
+    int cur = mgr->active_idx;
+    if (cur <= 0 || !mgr->fibers[0].active) {
+        pthread_mutex_unlock(&mgr->lock);
+        longjmp(*process->exit_jump, code);
+    }
+    // Hand control back to Fiber 0 so longjmp(*process->exit_jump) always runs on Fiber 0's OS stack.
+    mgr->abort_code = code;
+    mgr->fibers[cur].ctx = process->cpu;
+    process->cpu = mgr->fibers[0].ctx;
+    mem_wr32(process->cpu.mem, process->cpu.teb_self + 0x10u, mgr->fibers[0].handle);
+    mgr->active_idx = 0;
+    pthread_cond_signal(&mgr->fibers[0].cond);
+    while (!mgr->fibers[cur].deleted)
+        pthread_cond_wait(&mgr->fibers[cur].cond, &mgr->lock);
+    pthread_mutex_unlock(&mgr->lock);
+    longjmp(mgr->fibers[cur].exit_jb, 1);
+}
+
 void pg50_worker_yield(DD2Process* process) {
     PG50State* st = (PG50State*)process->pg50_state;
     if (!st || !st->fibers) return;
     PG50FiberManager* mgr = (PG50FiberManager*)st->fibers;
-    if (mgr->active_idx > 0 && mgr->fibers[mgr->active_idx].is_worker && mgr->fibers[0].active) {
-        pg50_switch_to_fiber(process, mgr->fibers[0].handle);
+    int ret_idx = (mgr->worker_caller_idx >= 0 && mgr->fibers[mgr->worker_caller_idx].active)
+                      ? mgr->worker_caller_idx
+                      : 0;
+    if (mgr->active_idx > 0 && mgr->fibers[mgr->active_idx].is_worker && mgr->fibers[ret_idx].active) {
+        pg50_switch_to_fiber(process, mgr->fibers[ret_idx].handle);
     }
 }
 
@@ -226,9 +269,11 @@ void pg50_tick_workers(DD2Process* process) {
     PG50State* st = (PG50State*)process->pg50_state;
     if (!st || !st->fibers) return;
     PG50FiberManager* mgr = (PG50FiberManager*)st->fibers;
-    if (mgr->active_idx != 0 || mgr->in_worker_tick)
+    int cur = mgr->active_idx;
+    if (cur < 0 || cur >= PG50_MAX_FIBERS || mgr->fibers[cur].is_worker || mgr->in_worker_tick)
         return;
     mgr->in_worker_tick = true;
+    mgr->worker_caller_idx = cur;
     for (int i = 1; i < PG50_MAX_FIBERS; i++) {
         if (mgr->fibers[i].active && mgr->fibers[i].is_worker && !mgr->fibers[i].exited && !mgr->fibers[i].deleted) {
             pg50_switch_to_fiber(process, mgr->fibers[i].handle);
@@ -265,8 +310,12 @@ void pg50_switch_to_fiber(DD2Process* process, uint32_t target_handle) {
 
     bool del = mgr->fibers[cur].deleted;
     bool is_main = mgr->fibers[cur].is_main;
+    int abort_code = is_main ? mgr->abort_code : 0;
     pthread_mutex_unlock(&mgr->lock);
 
+    if (abort_code && process->exit_jump) {
+        longjmp(*process->exit_jump, abort_code);
+    }
     if (del && !is_main) {
         longjmp(mgr->fibers[cur].exit_jb, 1);
     }
