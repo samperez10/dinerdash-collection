@@ -1,8 +1,9 @@
 # Diner Dash Collection — Native Android Port (ARM64)
 
 <p align="center">
+  <a href="https://github.com/samperez10/dinerdash-collection/releases/tag/latest-apk"><img src="https://img.shields.io/badge/Download-Latest%20APK-C62828?style=flat-square&logo=android&logoColor=white" alt="Download Latest APK" /></a>
   <img src="https://img.shields.io/badge/Platform-Android%20ARM64-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
-  <img src="https://img.shields.io/badge/Games-6%20Classic%20Titles-C62828?style=flat-square" alt="6 Classic Diner Dash Games" />
+  <img src="https://img.shields.io/badge/Games-6%20Classic%20Titles-455A64?style=flat-square" alt="6 Classic Diner Dash Games" />
   <img src="https://img.shields.io/badge/Engine-Native%20Static%20Recomp-1E88E5?style=flat-square" alt="Native Static Recompilation" />
   <img src="https://img.shields.io/badge/Offline-No%20Emulator-2E7D32?style=flat-square" alt="Offline, No Emulator Required" />
 </p>
@@ -10,6 +11,13 @@
 Play six classic **Diner Dash** PC time-management games (**Diner Dash**, **Diner Dash 2: Restaurant Rescue**, **Diner Dash 3: Flo on the Go**, **Diner Dash 4: Hometown Hero**, **Diner Dash 5: BOOM!**, and **Diner Dash: Flo Through Time**) natively and offline on **Android (ARM64)** — statically recompiled with no Windows emulator required, packaged behind a unified launcher.
 
 > No copyrighted game binaries, scripts, audio, or artwork are stored in this repository. Each title is lifted locally from user-supplied retail PC files at build time via `prepare.sh`.
+
+## Download
+
+- **Latest Release:** [Diner Dash Collection (`latest-apk`)](https://github.com/samperez10/dinerdash-collection/releases/tag/latest-apk)
+- **Direct APK (ARM64):** [dinerdash-collection-arm64.apk](https://github.com/samperez10/dinerdash-collection/releases/download/latest-apk/dinerdash-collection-arm64.apk)
+
+Requires an **ARM64 (64-bit) Android** device (Android 7.0+).
 
 ## Preview
 
