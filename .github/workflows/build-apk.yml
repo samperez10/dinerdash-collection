@@ -142,13 +142,29 @@ jobs:
           cmake --build build_host -j2
           ./build_host/runtime_unit_tests
           ./build_host/dd_host_test --game-dir games/dd1/game --save-dir /tmp/dd-save --playtest --dump-dir /tmp/dd-playtest
+      - name: Upload signed APK workflow artifact
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dinerdash-collection-arm64
+          path: dinerdash-collection-arm64.apk
+          retention-days: 7
       - name: Publish APK
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view latest-apk >/dev/null 2>&1; then
-            gh release upload latest-apk dinerdash-collection-arm64.apk --clobber
-          else
-            gh release create latest-apk dinerdash-collection-arm64.apk --title 'Diner Dash Collection' --notes 'Android ARM64'
+          if ! gh release view latest-apk >/dev/null 2>&1; then
+            gh release create latest-apk --title 'Diner Dash Collection' --notes 'Android ARM64' --latest
           fi
+          for attempt in 1 2 3; do
+            echo "Uploading dinerdash-collection-arm64.apk (attempt ${attempt}/3)..."
+            if timeout 180 gh release upload latest-apk dinerdash-collection-arm64.apk --clobber; then
+              gh release edit latest-apk --latest
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed or timed out; retrying in 10s..."
+            sleep 10
+          done
+          echo "ERROR: Failed to upload APK after 3 attempts" >&2
+          exit 1
