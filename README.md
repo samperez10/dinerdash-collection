@@ -4,10 +4,10 @@
   <img src="https://img.shields.io/badge/Platform-Android%20ARM64-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android ARM64" />
   <img src="https://img.shields.io/badge/Games-6%20Classic%20Titles-C62828?style=flat-square" alt="6 Classic Diner Dash Games" />
   <img src="https://img.shields.io/badge/Engine-Native%20Static%20Recomp-1E88E5?style=flat-square" alt="Native Static Recompilation" />
-  <img src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose Launcher" />
+  <img src="https://img.shields.io/badge/Offline-No%20Emulator-2E7D32?style=flat-square" alt="Offline, No Emulator Required" />
 </p>
 
-Play six classic **Diner Dash** PC time-management games (**Diner Dash**, **Diner Dash 2: Restaurant Rescue**, **Diner Dash 3: Flo on the Go**, **Diner Dash 4: Hometown Hero**, **Diner Dash 5: BOOM!**, and **Diner Dash: Flo Through Time**) natively and offline on **Android (ARM64)** — statically recompiled with no Windows emulator required, packaged behind a unified Jetpack Compose launcher.
+Play six classic **Diner Dash** PC time-management games (**Diner Dash**, **Diner Dash 2: Restaurant Rescue**, **Diner Dash 3: Flo on the Go**, **Diner Dash 4: Hometown Hero**, **Diner Dash 5: BOOM!**, and **Diner Dash: Flo Through Time**) natively and offline on **Android (ARM64)** — statically recompiled with no Windows emulator required, packaged behind a unified launcher.
 
 > No copyrighted game binaries, scripts, audio, or artwork are stored in this repository. Each title is lifted locally from user-supplied retail PC files at build time via `prepare.sh`.
 
@@ -44,7 +44,7 @@ Play six classic **Diner Dash** PC time-management games (**Diner Dash**, **Dine
 
 ## Features
 
-- **Unified Android Launcher:** Material 3 Jetpack Compose launcher with System/Light/Dark themes, floating pill navigation (`Play`, `Library`, `Settings`), playtime tracking, and retail-extracted game icons.
+- **Unified Launcher:** Light, dark, and system themes, floating pill navigation (`Play`, `Library`, `Settings`), playtime tracking, and retail-extracted game icons.
 - **Touch-First Controls:** Automatic Android soft keyboard (IME) on profile name fields, optional finger-offset customer dragging (`Lift dragged customers`), hidden desktop cursor, `4:3` / `Fill` scaling, and `Keep screen awake`.
 - **In-Game Quick Menu:** Auto-hiding edge handle for display mode, cursor visibility, instant audio mute, exit to launcher, and opt-in per-game cheats (hidden unless **Enable cheats** is turned on in Settings).
 - **Save Backup & Restore:** Persistent offline saves per game with one-tap Export, Import, and confirmed Reset from Settings or each title's options sheet.
