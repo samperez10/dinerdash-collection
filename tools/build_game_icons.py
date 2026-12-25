@@ -405,6 +405,149 @@ def compose_dd5_tile(pfp_path: Path) -> Image.Image:
     return paste_badge(tile, num5, target_h=182, shadow_rgb=(28, 10, 44))
 
 
+def compose_dd6_tile(pfp_path: Path) -> Image.Image:
+    """Compose authentic Diner Dash: Flo Through Time icon (time-vortex Flo with tray & sword, no '6')."""
+    src = extract_pfpk_image(pfp_path, "menu/mainmenu.jpg")
+    # Frame Flo flying across the emerald time vortex holding her silver cloche tray & sword,
+    # with pirate ship, castle, pyramids, flying car, and Grandma in view.
+    crop = src.crop((290, 8, 750, 468)).resize((512, 512), Image.Resampling.LANCZOS)
+    vig = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    vpx = vig.load()
+    for y in range(512):
+        dy = (y - 246.0) / 256.0
+        for x in range(512):
+            dx = (x - 256.0) / 256.0
+            d = math.hypot(dx, dy)
+            if d > 0.74:
+                a = int(min(92.0, ((d - 0.74) / 0.68) ** 1.6 * 115.0))
+                vpx[x, y] = (8, 28, 24, a)
+    return Image.alpha_composite(crop, vig)
+
+
+def _smooth_outline(alpha: Image.Image, radius: float) -> Image.Image:
+    b = alpha.filter(ImageFilter.GaussianBlur(radius=radius))
+    return b.point(lambda a: 0 if a < 28 else (255 if a > 92 else int((a - 28) * 255 / 64)))
+
+
+def render_collection_starburst_bg(size: int) -> Image.Image:
+    """Ruby-red diner diamond-checkered radial starburst for the Collection launcher icon."""
+    img = Image.new("RGBA", (size, size))
+    px = img.load()
+    cx, cy = (size - 1) * 0.5, (size - 1) * 0.46
+    max_r = size * 0.65
+    tile = max(8.0, size / 11.0)
+    for y in range(size):
+        dy = y - cy
+        for x in range(size):
+            dx = x - cx
+            dist = min(1.0, math.hypot(dx, dy) / max_r)
+            ang = math.atan2(dy, dx)
+            t = dist ** 1.15
+            if t < 0.40:
+                u = t / 0.40
+                r = int(255 + (224 - 255) * u)
+                g = int(202 + (44 - 202) * u)
+                b = int(84 + (50 - 84) * u)
+            else:
+                u = (t - 0.40) / 0.60
+                r = int(224 + (118 - 224) * u)
+                g = int(44 + (12 - 44) * u)
+                b = int(50 + (24 - 50) * u)
+            ray = 0.5 + 0.5 * math.cos(ang * 12.0)
+            ray_boost = int(18 * ray * (1.0 - 0.30 * dist))
+            u_rot = (dx + dy) / tile
+            v_rot = (dx - dy) / tile
+            chk = int(10 * (1.0 - 0.38 * dist)) if ((int(math.floor(u_rot)) + int(math.floor(v_rot))) & 1) else 0
+            px[x, y] = (
+                min(255, r + ray_boost + chk),
+                min(255, g + int(ray_boost * 0.55) + chk),
+                min(255, b + int(ray_boost * 0.25) + chk),
+                255,
+            )
+    return img
+
+
+def build_collection_launcher_icons(flo_src: Image.Image, res_out: Path) -> None:
+    """Build Android adaptive + legacy mipmaps starring authentic PlayFirst Flo."""
+    sz = 512
+    bg = render_collection_starburst_bg(sz)
+
+    w, h = flo_src.size
+    bust = flo_src.crop((0, 0, w, int(h * 0.63)))
+    bb = bust.getbbox()
+    if bb:
+        bust = bust.crop((bb[0], bb[1], bb[2], bust.height))
+    tw = int(sz * 0.62)
+    th = int(round(bust.height * (tw / bust.width)))
+    flo = bust.resize((tw, th), Image.Resampling.LANCZOS)
+
+    pad = 24
+    padded = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (0, 0, 0, 0))
+    padded.paste(flo, (pad, pad), flo)
+    a = padded.getchannel("A")
+    rim_a = _smooth_outline(a, 5.5)
+    rim = Image.new("RGBA", padded.size, (255, 248, 224, 0))
+    rim.putalpha(rim_a)
+    sh = Image.new("RGBA", padded.size, (58, 6, 16, 0))
+    sh.putalpha(rim_a.point(lambda v: int(v * 0.55)))
+
+    px_x = (sz - padded.width) // 2 - 4
+    px_y = 84
+
+    medallion = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    md = ImageDraw.Draw(medallion)
+    cx, cy = sz // 2, sz // 2
+    md.ellipse((cx - 158, cy - 158, cx + 158, cy + 158), outline=(255, 232, 164, 155), width=6)
+    md.ellipse((cx - 148, cy - 148, cx + 148, cy + 148), outline=(255, 250, 232, 90), width=2)
+
+    fg = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    fg = Image.alpha_composite(fg, medallion)
+    sh_c = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    sh_c.paste(sh, (px_x + 5, px_y + 9), sh)
+    sh_c = sh_c.filter(ImageFilter.GaussianBlur(radius=8))
+    fg = Image.alpha_composite(fg, sh_c)
+    fg.paste(rim, (px_x, px_y), rim)
+    fg.paste(padded, (px_x, px_y), padded)
+
+    full = Image.alpha_composite(bg, fg)
+    # Crop inner 66.7% safe zone for legacy launcher icons (square rounded + round)
+    s0 = int(round(sz * (1.0 / 6.0)))
+    s1 = sz - s0
+    legacy_src = full.crop((s0, s0, s1, s1))
+
+    densities = [
+        ("mipmap-mdpi", 108, 48),
+        ("mipmap-hdpi", 162, 72),
+        ("mipmap-xhdpi", 216, 96),
+        ("mipmap-xxhdpi", 324, 144),
+        ("mipmap-xxxhdpi", 432, 192),
+    ]
+    for folder, adapt_sz, leg_sz in densities:
+        mdir = res_out / folder
+        mdir.mkdir(parents=True, exist_ok=True)
+        bg.resize((adapt_sz, adapt_sz), Image.Resampling.LANCZOS).convert("RGB").save(
+            mdir / "ic_collection_bg.png", "PNG", optimize=True
+        )
+        fg.resize((adapt_sz, adapt_sz), Image.Resampling.LANCZOS).save(
+            mdir / "ic_collection_fg.png", "PNG", optimize=True
+        )
+        # Legacy rounded-square icon
+        sq = legacy_src.resize((leg_sz, leg_sz), Image.Resampling.LANCZOS)
+        sq_mask = Image.new("L", (leg_sz, leg_sz), 0)
+        ImageDraw.Draw(sq_mask).rounded_rectangle(
+            (0, 0, leg_sz - 1, leg_sz - 1), radius=max(6, leg_sz // 5), fill=255
+        )
+        sq_out = Image.new("RGBA", (leg_sz, leg_sz), (0, 0, 0, 0))
+        sq_out.paste(sq, (0, 0), sq_mask)
+        sq_out.save(mdir / "ic_collection_launcher.png", "PNG", optimize=True)
+        # Legacy round icon
+        rd_mask = Image.new("L", (leg_sz, leg_sz), 0)
+        ImageDraw.Draw(rd_mask).ellipse((0, 0, leg_sz - 1, leg_sz - 1), fill=255)
+        rd_out = Image.new("RGBA", (leg_sz, leg_sz), (0, 0, 0, 0))
+        rd_out.paste(sq, (0, 0), rd_mask)
+        rd_out.save(mdir / "ic_collection_launcher_round.png", "PNG", optimize=True)
+
+
 def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
                 shadow_rgb: tuple[int, int, int]) -> Image.Image:
     bw = int(round(badge.width * (target_h / badge.height)))
@@ -423,9 +566,9 @@ def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
 
 
 def main() -> int:
-    if len(sys.argv) not in (4, 5, 6, 7):
+    if len(sys.argv) not in (4, 5, 6, 7, 8):
         print(
-            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] [dd4_assets_dir] [dd5_assets_dir] <res_out_dir>",
+            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] [dd4_assets_dir] [dd5_assets_dir] [dd6_assets_dir] <res_out_dir>",
             file=sys.stderr,
         )
         return 2
@@ -434,8 +577,10 @@ def main() -> int:
     dd2_assets = Path(sys.argv[2])
     dd3_assets = Path(sys.argv[3]) if len(sys.argv) >= 5 else None
     dd4_assets = Path(sys.argv[4]) if len(sys.argv) >= 6 else None
-    dd5_assets = Path(sys.argv[5]) if len(sys.argv) == 7 else None
-    nodpi = Path(sys.argv[-1]) / "drawable-nodpi"
+    dd5_assets = Path(sys.argv[5]) if len(sys.argv) >= 7 else None
+    dd6_assets = Path(sys.argv[6]) if len(sys.argv) == 8 else None
+    res_out = Path(sys.argv[-1])
+    nodpi = res_out / "drawable-nodpi"
     nodpi.mkdir(parents=True, exist_ok=True)
 
     # DD1: authentic 2004 GameLab flo_win on coral-red diner diamond backdrop
@@ -476,7 +621,15 @@ def main() -> int:
         tile5 = compose_dd5_tile(dd5_assets / "assets.pfp")
         tile5.convert("RGB").save(nodpi / "ic_game_dd5.png", "PNG", optimize=True)
 
-    print(f"Generated authentic port icons in {nodpi}")
+    # Flo Through Time: authentic 2008 emerald time-vortex Flo with tray & sword (no fake '6')
+    if dd6_assets is not None:
+        tile6 = compose_dd6_tile(dd6_assets / "assets.pfp")
+        tile6.convert("RGB").save(nodpi / "ic_game_dd6.png", "PNG", optimize=True)
+
+    # Collection app icon: authentic PlayFirst Flo on ruby-red diner diamond starburst
+    build_collection_launcher_icons(flo2, res_out)
+
+    print(f"Generated authentic port + collection icons in {res_out}")
     return 0
 
 

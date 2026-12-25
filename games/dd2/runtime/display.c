@@ -1096,11 +1096,14 @@ static void copy_rect(DD2Process* p, Surface* dst, unsigned x, unsigned y, Surfa
     }
 }
 
-static bool find_dd5_textedit(const uint8_t* mem, uint32_t heap_next, uint32_t win, int depth) {
+static bool find_pf_textedit(const uint8_t* mem, uint32_t heap_next, uint32_t win, int depth) {
     if (depth > 8 || win < 0x00400000u || win + 0x64u > heap_next)
         return false;
     uint32_t vt = mem_rd32(mem, win);
-    if ((vt == 0x0067cdc4u || vt == 0x006777acu || vt == 0x00679c84u) && mem_rd8(mem, win + 0x60u) != 0)
+    // DD5: TTextEdit (0x67cdc4), TTextEditExtra (0x6777ac), TTextEditFB (0x679c84)
+    // DD6: TTextEdit (0x62365c), TTextEditExtra (0x60db4c)
+    if ((vt == 0x0067cdc4u || vt == 0x006777acu || vt == 0x00679c84u ||
+         vt == 0x0062365cu || vt == 0x0060db4cu) && mem_rd8(mem, win + 0x60u) != 0)
         return true;
     uint32_t head = mem_rd32(mem, win + 0x0cu);
     uint32_t count = mem_rd32(mem, win + 0x10u);
@@ -1111,7 +1114,7 @@ static bool find_dd5_textedit(const uint8_t* mem, uint32_t heap_next, uint32_t w
         if (cur < 0x00400000u || cur + 12u > heap_next)
             break;
         uint32_t child = mem_rd32(mem, cur + 8u);
-        if (find_dd5_textedit(mem, heap_next, child, depth + 1))
+        if (find_pf_textedit(mem, heap_next, child, depth + 1))
             return true;
         cur = mem_rd32(mem, cur);
     }
@@ -1226,20 +1229,21 @@ static void surface_method(DD2Process* process, uint32_t method) {
             surface->pixels = pixels;
         }
         process->text_input_active = process->frame_saw_textfield;
-        // For PFP-packed Playground 5.0 games (DD5), traverse the active TWindow tree
-        // from TApplication -> TApplicationImpl (+0x898 TWindowManager) -> +0x3c (active/modal)
-        // and +0x0c (root window) to detect any focused TTextEdit / TTextEditExtra / TTextEditFB.
+        // For PFP-packed PlayFirst games (DD5/DD6), traverse the active TWindow tree
+        // from TApplication -> TApplicationImpl (+win_mgr_offset TWindowManager) -> +0x3c/+0x0c
+        // to detect any focused TTextEdit / TTextEditExtra / TTextEditFB.
         if (!process->text_input_active && process->cfg.custom_cfg && process->cfg.app_ptr_va) {
+            uint32_t wm_off = process->cfg.win_mgr_offset ? process->cfg.win_mgr_offset : 0x898u;
             uint32_t app = mem_rd32(cpu->mem, process->cfg.app_ptr_va);
             if (app >= 0x00400000u && app + 4u <= process->heap_next) {
                 uint32_t impl = mem_rd32(cpu->mem, app);
-                if (impl >= 0x00400000u && impl + 0x89cu <= process->heap_next) {
-                    uint32_t wm = mem_rd32(cpu->mem, impl + 0x898u);
+                if (impl >= 0x00400000u && impl + wm_off + 4u <= process->heap_next) {
+                    uint32_t wm = mem_rd32(cpu->mem, impl + wm_off);
                     if (wm >= 0x00400000u && wm + 0x40u <= process->heap_next) {
                         uint32_t modal = mem_rd32(cpu->mem, wm + 0x3cu);
                         uint32_t root = mem_rd32(cpu->mem, wm + 0x0cu);
-                        if (find_dd5_textedit(cpu->mem, process->heap_next, modal, 0) ||
-                            find_dd5_textedit(cpu->mem, process->heap_next, root, 0)) {
+                        if (find_pf_textedit(cpu->mem, process->heap_next, modal, 0) ||
+                            find_pf_textedit(cpu->mem, process->heap_next, root, 0)) {
                             process->text_input_active = true;
                             if (process->frame_tf_count == 0) {
                                 process->frame_tf_rects[0] = (DD2Rect){210, 180, 590, 240};

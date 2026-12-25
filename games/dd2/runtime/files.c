@@ -40,7 +40,8 @@ static bool extract_asset_rel(const char* name, char* rel_out, size_t cap) {
         return false;
     const char* local = relative;
     if (!strncasecmp(local, "c:/dd2/", 7) || !strncasecmp(local, "c:/dd3/", 7) ||
-        !strncasecmp(local, "c:/dd4/", 7) || !strncasecmp(local, "c:/dd5/", 7))
+        !strncasecmp(local, "c:/dd4/", 7) || !strncasecmp(local, "c:/dd5/", 7) ||
+        !strncasecmp(local, "c:/dd6/", 7))
         local += 7;
     if (!strncasecmp(local, "./", 2))
         local += 2;
@@ -177,14 +178,16 @@ static bool resolve_save_path(DD2Process* process, const char* name, char* out, 
         return false;
     const char* local = relative;
     if (!strncasecmp(local, "c:/dd2save", 10) || !strncasecmp(local, "c:/dd3save", 10) ||
-        !strncasecmp(local, "c:/dd4save", 10) || !strncasecmp(local, "c:/dd5save", 10)) {
+        !strncasecmp(local, "c:/dd4save", 10) || !strncasecmp(local, "c:/dd5save", 10) ||
+        !strncasecmp(local, "c:/dd6save", 10)) {
         local += 10;
         if (*local == '/')
             local++;
         else if (*local != '\0')
             return false;
     } else if (!strncasecmp(local, "c:/dd2/", 7) || !strncasecmp(local, "c:/dd3/", 7) ||
-               !strncasecmp(local, "c:/dd4/", 7) || !strncasecmp(local, "c:/dd5/", 7)) {
+               !strncasecmp(local, "c:/dd4/", 7) || !strncasecmp(local, "c:/dd5/", 7) ||
+               !strncasecmp(local, "c:/dd6/", 7)) {
         local += 7;
         while (*local == '/')
             local++;
@@ -192,6 +195,7 @@ static bool resolve_save_path(DD2Process* process, const char* name, char* out, 
             !strcasecmp(local, "logfile.txt") || !strcasecmp(local, "dinerdash2.exe") ||
             !strcasecmp(local, "Diner Dash - Flo On The Go.exe") ||
             !strcasecmp(local, "dinerdash4.exe") || !strcasecmp(local, "Diner Dash 5 - BOOM.exe") ||
+            !strcasecmp(local, "Diner Dash-Flo Through Time.exe") ||
             !strcasecmp(local, "pflib.dll"))
             return false;
     } else {
@@ -349,7 +353,8 @@ static uint32_t open_file(DD2Process* process, const char* name, uint32_t access
                    !strcasecmp(name, "C:\\DD2\\logfile.txt") || !strcasecmp(name, "C:\\DD3/logfile.txt") ||
                    !strcasecmp(name, "C:\\DD3\\logfile.txt") || !strcasecmp(name, "C:\\DD4/logfile.txt") ||
                    !strcasecmp(name, "C:\\DD4\\logfile.txt") || !strcasecmp(name, "C:\\DD5/logfile.txt") ||
-                   !strcasecmp(name, "C:\\DD5\\logfile.txt");
+                   !strcasecmp(name, "C:\\DD5\\logfile.txt") || !strcasecmp(name, "C:\\DD6/logfile.txt") ||
+                   !strcasecmp(name, "C:\\DD6\\logfile.txt");
     if (logging && (mode == 2 || mode == 4)) {
         handle = &g_log_sentinel;
         kind = DD2_FILE_LOG;
@@ -464,6 +469,8 @@ uint32_t dd2_get_file_attrs_path(DD2Process* process, const char* requested) {
         !strcasecmp(requested, "C:\\DD4") || !strcasecmp(requested, "C:\\DD4\\") ||
         !strcasecmp(requested, "C:\\DD4\\assets") || !strcasecmp(requested, "C:\\DD5") ||
         !strcasecmp(requested, "C:\\DD5\\") || !strcasecmp(requested, "C:\\DD5\\assets") ||
+        !strcasecmp(requested, "C:\\DD6") || !strcasecmp(requested, "C:\\DD6\\") ||
+        !strcasecmp(requested, "C:\\DD6\\assets") ||
         !strcasecmp(requested, "assets")) {
         return 16u;
     }
@@ -617,6 +624,8 @@ bool dd2_file_call(DD2Process* process, const char* name) {
             !strcasecmp(requested, "C:\\DD4") || !strcasecmp(requested, "C:\\DD4\\") ||
             !strcasecmp(requested, "C:\\DD4\\assets") || !strcasecmp(requested, "C:\\DD5") ||
             !strcasecmp(requested, "C:\\DD5\\") || !strcasecmp(requested, "C:\\DD5\\assets") ||
+            !strcasecmp(requested, "C:\\DD6") || !strcasecmp(requested, "C:\\DD6\\") ||
+            !strcasecmp(requested, "C:\\DD6\\assets") ||
             !strcasecmp(requested, "assets")) {
             finish(cpu, 1, 16);
         } else if (resolve_save_path(process, requested, path, sizeof(path)) && !stat(path, &st)) {

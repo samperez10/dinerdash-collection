@@ -25,7 +25,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
-      - name: Prepare DD1, DD2, DD3, DD4 and DD5 assets and verify lifters
+      - name: Prepare DD1..DD6 assets and verify lifters
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -49,8 +49,12 @@ jobs:
           echo '5d6dcc06f20dd07813d3eea65c6871723c2122a5e09b6453c7ac7a662365c58f  dd5-assets.tar' | sha256sum -c -
           mkdir -p games/dd5/build/gamefiles
           tar -xf dd5-assets.tar -C games/dd5/build/gamefiles
+          gh release download assets-dd6 -p dd6-assets.tar
+          echo '30ab7615b0f70017a987312e4c16ab5952f5452cb275b9715e848f0d80340263  dd6-assets.tar' | sha256sum -c -
+          mkdir -p games/dd6/build/gamefiles
+          tar -xf dd6-assets.tar -C games/dd6/build/gamefiles
           python3 games/dd1/tools/test_lingo_lifter.py
-          bash prepare.sh games/dd1/game games/dd2/build/gamefiles games/dd3/build/gamefiles games/dd4/build/gamefiles games/dd5/build/gamefiles
+          bash prepare.sh games/dd1/game games/dd2/build/gamefiles games/dd3/build/gamefiles games/dd4/build/gamefiles games/dd5/build/gamefiles games/dd6/build/gamefiles
           python3 games/dd2/tools/check_bindings.py games/dd2/build/gamefiles --dispatch games/dd2/generated/dll/recomp_dispatch.c
       - name: Install Android toolchain and ccache
         run: |
@@ -103,11 +107,17 @@ jobs:
           unzip -t "$apk" assets/dd5/dir_index.txt
           unzip -t "$apk" assets/dd5/exe/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash5.so
+          unzip -t "$apk" assets/dd6/assets/assets.pfp
+          unzip -t "$apk" assets/dd6/assets/downloads/_default/restaurants/prehistoric/strings.xml
+          unzip -t "$apk" assets/dd6/assets/strings.xml
+          unzip -t "$apk" assets/dd6/dir_index.txt
+          unzip -t "$apk" assets/dd6/exe/image.bin
+          unzip -t "$apk" lib/arm64-v8a/libdinerdash6.so
           python3 - "$apk" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
               names = set(z.namelist())
-              for tag in ("dd2", "dd3", "dd4", "dd5"):
+              for tag in ("dd2", "dd3", "dd4", "dd5", "dd6"):
                   di = z.read(f"assets/{tag}/dir_index.txt").decode("utf-8")
                   missing = []
                   total = 0

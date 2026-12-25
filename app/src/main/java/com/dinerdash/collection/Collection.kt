@@ -58,7 +58,10 @@ data class GameEntry(
     val playedMs: Long = 0L,
     val savedAtMs: Long = 0L,
     val saveBytes: Long = 0L
-)
+) {
+    val displayName: String
+        get() = if (subtitle.isNotEmpty() && title == "Diner Dash") "$title: $subtitle" else title
+}
 
 data class GlobalDefaults(
     val aspectFill: Boolean = true,
@@ -196,14 +199,14 @@ fun Collection(
                 shape = RoundedCornerShape(24.dp),
                 title = {
                     Text(
-                        text = "Delete ${target.title} save?",
+                        text = "Delete ${target.displayName} save?",
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
                 },
                 text = {
                     Text(
-                        text = "This permanently removes your saved profile and progress for ${target.title}. This cannot be undone.",
+                        text = "This permanently removes your saved profile and progress for ${target.displayName}. This cannot be undone.",
                         fontSize = 14.sp,
                         lineHeight = 20.sp
                     )
@@ -712,7 +715,7 @@ private fun GameDetailsScreen(
                 )
             }
             Text(
-                text = game.title,
+                text = game.displayName,
                 color = palette.textPrimary,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
@@ -974,7 +977,7 @@ private fun SaveGameRow(
                 GameIconTile(game.iconRes, size = 40.dp, corner = 10.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = game.title,
+                        text = game.displayName,
                         color = palette.textPrimary,
                         fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold
@@ -1023,7 +1026,7 @@ private fun SaveGameRow(
                     modifier = Modifier
                         .size(40.dp)
                         .pressScale()
-                        .semantics { contentDescription = "Delete ${game.title} save" }
+                        .semantics { contentDescription = "Delete ${game.displayName} save" }
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(

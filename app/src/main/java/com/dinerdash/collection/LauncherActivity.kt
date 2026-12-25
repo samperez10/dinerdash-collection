@@ -25,12 +25,14 @@ class LauncherActivity : ComponentActivity() {
     private val dd3Prefs by lazy { getSharedPreferences(DD3Activity.PREFS_NAME, MODE_PRIVATE) }
     private val dd4Prefs by lazy { getSharedPreferences(DD4Activity.PREFS_NAME, MODE_PRIVATE) }
     private val dd5Prefs by lazy { getSharedPreferences(DD5Activity.PREFS_NAME, MODE_PRIVATE) }
+    private val dd6Prefs by lazy { getSharedPreferences(DD6Activity.PREFS_NAME, MODE_PRIVATE) }
 
     private val dd1Save by lazy { File(filesDir, "dinerdash_save/lunchprefs.pref") }
     private val dd2Save by lazy { File(filesDir, "dd2_save/prefs.dat") }
     private val dd3Save by lazy { File(filesDir, "dd3_save/prefs.dat") }
     private val dd4Save by lazy { File(filesDir, "dd4_save/playfirst/dinerdashhometownhero/prefsdb.dat") }
     private val dd5Save by lazy { File(filesDir, "dd5_save/playfirst/diner-dash-5-boom-collectors/prefsdb.dat") }
+    private val dd6Save by lazy { File(filesDir, "dd6_save/playfirst/dinerdash4flothroughtime/prefs.dat") }
 
     private var themeMode by mutableStateOf("System")
     private var featuredId by mutableStateOf("dd2")
@@ -113,6 +115,7 @@ class LauncherActivity : ComponentActivity() {
                     dd3Prefs.edit().putBoolean(DD3Activity.KEY_ASPECT_FILL, enabled).apply()
                     dd4Prefs.edit().putBoolean(DD4Activity.KEY_ASPECT_FILL, enabled).apply()
                     dd5Prefs.edit().putBoolean(DD5Activity.KEY_ASPECT_FILL, enabled).apply()
+                    dd6Prefs.edit().putBoolean(DD6Activity.KEY_ASPECT_FILL, enabled).apply()
                     refreshState()
                 },
                 onDefaultHideCursor = { enabled ->
@@ -122,6 +125,7 @@ class LauncherActivity : ComponentActivity() {
                     dd3Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     dd4Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     dd5Prefs.edit().putBoolean("hide_cursor", enabled).apply()
+                    dd6Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     refreshState()
                 },
                 onDefaultDragLift = { enabled ->
@@ -131,6 +135,7 @@ class LauncherActivity : ComponentActivity() {
                     dd3Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     dd4Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     dd5Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    dd6Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     refreshState()
                 },
                 onGameAspectFill = { id, enabled ->
@@ -176,6 +181,7 @@ class LauncherActivity : ComponentActivity() {
                         "dd3" -> DD3Activity::class.java
                         "dd4" -> DD4Activity::class.java
                         "dd5" -> DD5Activity::class.java
+                        "dd6" -> DD6Activity::class.java
                         else -> GameActivity::class.java
                     }
                     startActivity(Intent(this, target))
@@ -194,6 +200,7 @@ class LauncherActivity : ComponentActivity() {
         "dd3" -> dd3Prefs
         "dd4" -> dd4Prefs
         "dd5" -> dd5Prefs
+        "dd6" -> dd6Prefs
         else -> dd1Prefs
     }
 
@@ -202,6 +209,7 @@ class LauncherActivity : ComponentActivity() {
         "dd3" -> dd3Save
         "dd4" -> dd4Save
         "dd5" -> dd5Save
+        "dd6" -> dd6Save
         else -> dd1Save
     }
 
@@ -219,6 +227,7 @@ class LauncherActivity : ComponentActivity() {
         val dd3Exists = dd3Save.exists()
         val dd4Exists = dd4Save.exists()
         val dd5Exists = dd5Save.exists()
+        val dd6Exists = dd6Save.exists()
 
         games = listOf(
             GameEntry(
@@ -293,11 +302,17 @@ class LauncherActivity : ComponentActivity() {
             ),
             GameEntry(
                 id = "dd6",
-                title = "Diner Dash 6",
+                title = "Diner Dash",
                 subtitle = "Flo Through Time",
-                year = "2011",
+                year = "2008",
                 iconRes = R.drawable.ic_game_dd6,
-                playable = false
+                playable = true,
+                aspectFill = dd6Prefs.getBoolean(DD6Activity.KEY_ASPECT_FILL, defaults.aspectFill),
+                hideCursor = dd6Prefs.getBoolean("hide_cursor", defaults.hideCursor),
+                dragLift = dd6Prefs.getBoolean("drag_lift", defaults.dragLift),
+                playedMs = preferences.getLong("dd6.played", 0L),
+                savedAtMs = if (dd6Exists) dd6Save.lastModified() else 0L,
+                saveBytes = if (dd6Exists) dd6Save.length() else 0L
             )
         )
     }

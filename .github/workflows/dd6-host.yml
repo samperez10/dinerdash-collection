@@ -1,0 +1,54 @@
+name: DD6 host verification
+on:
+  push:
+    branches: [main, 'dd6/**']
+    paths:
+      - 'games/dd6/**'
+      - 'games/dd4/runtime/**'
+      - 'games/dd2/tools/lift.py'
+      - 'games/dd2/tools/simd.py'
+      - 'games/dd2/runtime/**'
+      - 'games/dd2/tests/compare_simd.py'
+      - '.github/workflows/dd6-host.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dd6-host-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install DD6 build tools
+        run: |
+          python -m pip install -r games/dd2/requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build
+      - name: Verify private inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download assets-dd6 -p dd6-assets.tar
+          echo '30ab7615b0f70017a987312e4c16ab5952f5452cb275b9715e848f0d80340263  dd6-assets.tar' | sha256sum -c -
+          mkdir -p games/dd6/build/gamefiles
+          tar -xf dd6-assets.tar -C games/dd6/build/gamefiles
+      - name: Lift DD6 and verify SIMD semantics against Unicorn
+        run: |
+          python3 games/dd6/tools/lift.py games/dd6/build/gamefiles -o games/dd6/generated
+          python3 games/dd2/tests/compare_simd.py games/dd6/generated
+      - name: Exercise boot, display, gameplay, drag-lift, saves, Closet and DirectSound 7 audio
+        env:
+          CC: clang
+        run: |
+          cmake -S games/dd6 -B games/dd6/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDD6_ASSETS="$PWD/games/dd6/build/gamefiles/assets"
+          cmake --build games/dd6/build -j2
+          ctest --test-dir games/dd6/build --output-on-failure

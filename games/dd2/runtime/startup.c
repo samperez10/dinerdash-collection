@@ -493,6 +493,11 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
                 mem_wr16(mem, dest + 2 * i, ch);
         }
         finish(cpu, wide ? 8 : 6, count);
+    } else if (!strcmp(name, "lstrcpyA")) {
+        uint32_t dst = first, src = arg(cpu, 1);
+        if (dst && src)
+            strcpy((char*)mem + dst, (const char*)mem + src);
+        finish(cpu, 2, dst);
     } else if (!strcmp(name, "lstrcpynA")) {
         uint32_t dst = first, src = arg(cpu, 1);
         int32_t maxc = (int32_t)arg(cpu, 2);
@@ -570,6 +575,8 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
     }
     if (!strcasecmp(dll, "ddraw.dll") && !strcmp(name, "DirectDrawCreateEx")) {
         dd2_create_display(process);
+    } else if (!strcasecmp(dll, "ddraw.dll") && !strcmp(name, "DirectDrawEnumerateExA")) {
+        finish(cpu, 3, 0);
     } else if (!strcasecmp(dll, "dsound.dll") && !strcmp(name, "ord_1")) {
         dd2_audio_create(process);
     } else if (!strcasecmp(dll, "ole32.dll") && !strcmp(name, "CoInitialize")) {

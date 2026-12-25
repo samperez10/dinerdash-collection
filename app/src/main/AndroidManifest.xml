@@ -33,5 +33,10 @@
             android:theme="@style/Theme.DinerDash.Fullscreen"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
             android:windowSoftInputMode="adjustNothing|stateHidden"/>
+        <activity android:name=".DD6Activity"
+            android:exported="false" android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.DinerDash.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
+            android:windowSoftInputMode="adjustNothing|stateHidden"/>
     </application>
 </manifest>

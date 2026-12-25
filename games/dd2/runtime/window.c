@@ -292,6 +292,8 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
             finish(cpu, 5, 1);
         } else {
             dd2_audio_tick(process);
+            if (process->cfg.custom_cfg && process->cfg.tick_workers)
+                process->cfg.tick_workers(process);
             finish(cpu, 5, 0);
         }
     } else if (!strcmp(name, "TranslateMessage")) {
@@ -332,6 +334,8 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 2, 0);
     } else if (!strcmp(name, "MsgWaitForMultipleObjects")) {
         dd2_audio_tick(process);
+        if (process->cfg.custom_cfg && process->cfg.tick_workers)
+            process->cfg.tick_workers(process);
         dd2_idle(process);
         finish(cpu, 5, process->msg_count ? 0u : 258u);
     } else if (!strcmp(name, "SystemParametersInfoA")) {
@@ -350,6 +354,8 @@ void dd2_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 1, first == WINDOW && process->window_created);
     } else if (!strcmp(name, "SetParent")) {
         finish(cpu, 2, 0);
+    } else if (!strcmp(name, "DrawTextA")) {
+        finish(cpu, 5, 16);
     } else {
         recomp_unimplemented(cpu, slot, name);
     }

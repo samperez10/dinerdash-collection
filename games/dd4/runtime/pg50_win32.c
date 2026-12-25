@@ -1204,6 +1204,11 @@ bool pg50_import_call(DD2Process* process, uint32_t slot, const char* dll, const
         }
         if (!strcmp(name, "DeleteDC") || !strcmp(name, "DeleteObject")) { finish(cpu, 1, 1); return true; }
         if (!strcmp(name, "SelectObject")) { finish(cpu, 2, 0x6100u); return true; }
+        if (!strcmp(name, "BitBlt")) { finish(cpu, 9, 1); return true; }
+        if (!strcmp(name, "StretchBlt")) { finish(cpu, 11, 1); return true; }
+        if (!strcmp(name, "SetTextColor")) { finish(cpu, 2, 0); return true; }
+        if (!strcmp(name, "SetBkMode")) { finish(cpu, 2, 1); return true; }
+        if (!strcmp(name, "GetPaletteEntries")) { finish(cpu, 4, 0); return true; }
         if (!strcmp(name, "GetDIBits")) { finish(cpu, 7, 0); return true; }
         if (!strcmp(name, "GetObjectW")) {
             uint32_t sz = arg(cpu, 1), buf = arg(cpu, 2);

@@ -6,8 +6,9 @@ dd2_game=${2:-games/dd2/build/gamefiles}
 dd3_game=${3:-games/dd3/build/gamefiles}
 dd4_game=${4:-games/dd4/build/gamefiles}
 dd5_game=${5:-games/dd5/build/gamefiles}
+dd6_game=${6:-games/dd6/build/gamefiles}
 
-mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll inputs/assets/dd3/exe inputs/assets/dd4/exe inputs/assets/dd5/exe
+mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll inputs/assets/dd3/exe inputs/assets/dd4/exe inputs/assets/dd5/exe inputs/assets/dd6/exe
 
 # --- Diner Dash 1 ---
 python3 games/dd1/tools/lingo_lift.py "$dd1_game" -o games/dd1/generated --tus 16
@@ -39,11 +40,17 @@ cp games/dd5/generated/exe/image.bin inputs/assets/dd5/exe/image.bin
 rm -rf inputs/assets/dd5/assets
 cp -r "$dd5_game/assets" inputs/assets/dd5/assets
 
+# --- Diner Dash: Flo Through Time ---
+python3 games/dd6/tools/lift.py "$dd6_game" -o games/dd6/generated
+cp games/dd6/generated/exe/image.bin inputs/assets/dd6/exe/image.bin
+rm -rf inputs/assets/dd6/assets
+cp -r "$dd6_game/assets" inputs/assets/dd6/assets
+
 # --- Asset directory & case-insensitive indexes for Android AAssetManager ---
 python3 - <<'PY'
 import os
 from pathlib import Path
-for tag in ("dd2", "dd3", "dd4", "dd5"):
+for tag in ("dd2", "dd3", "dd4", "dd5", "dd6"):
     root = Path("inputs/assets") / tag / "assets"
     lines = []
     for cur, dirs, files in os.walk(root):
@@ -59,5 +66,5 @@ for tag in ("dd2", "dd3", "dd4", "dd5"):
     (Path("inputs/assets") / tag / "dir_index.txt").write_text("".join(lines), encoding="utf-8")
 PY
 
-# --- Authentic per-game launcher icons (built into ignored inputs/res) ---
-python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" "$dd4_game/assets" "$dd5_game/assets" inputs/res
+# --- Authentic per-game launcher icons + Flo collection icon (built into ignored inputs/res) ---
+python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" "$dd4_game/assets" "$dd5_game/assets" "$dd6_game/assets" inputs/res
