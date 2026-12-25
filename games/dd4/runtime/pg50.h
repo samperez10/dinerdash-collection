@@ -56,6 +56,7 @@ typedef struct PG50State {
     uint32_t timer_count;
     uint32_t hook_count;
     uint32_t gdi_count;
+    uint32_t event_count;
     PG50FileMap maps[64];
     PG50MapView views[64];
 } PG50State;

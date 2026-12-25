@@ -374,6 +374,7 @@ int main(int argc, char** argv) {
             .version_ls = 0x00010012u, // 1.0.1.18
             .cursor_mgr_va = 0x008bf604u,
             .custom_import_call = pg50_import_call,
+            .abort_to_main = pg50_abort_to_main,
         },
         .heap_next = 0x01000000u,
         .sleep_ms_cap = UINT32_MAX,

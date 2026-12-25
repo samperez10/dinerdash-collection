@@ -81,6 +81,7 @@ typedef struct PFGameConfig {
     uint32_t audio_get_snd_va;
     uint32_t audio_update_va;
     bool (*custom_import_call)(struct DD2Process* process, uint32_t slot, const char* dll, const char* name);
+    void (*abort_to_main)(struct DD2Process* process, int code);
 } PFGameConfig;
 
 // One process and its main thread.

@@ -860,6 +860,7 @@ void gameThreadMain(uint64_t mySessionId) {
     proc->cfg.audio_get_snd_va = 0x0052d190u;
     proc->cfg.audio_update_va = 0x00556c20u;
     proc->cfg.custom_import_call = pg50_import_call;
+    proc->cfg.abort_to_main = pg50_abort_to_main;
 
     proc->heap_next = 0x01000000u;
     proc->sleep_ms_cap = 16u;

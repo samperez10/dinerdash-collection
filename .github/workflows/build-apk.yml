@@ -93,6 +93,8 @@ jobs:
           unzip -t "$apk" assets/dd3/exe/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash3.so
           unzip -t "$apk" assets/dd4/assets/strings.xml
+          unzip -t "$apk" assets/dd4/assets/downloads/_default/restaurants/cruiseship/map/states.xml
+          unzip -t "$apk" assets/dd4/assets/downloads/_default/paperdoll/flo_accessory1/accessory1_ui.png
           unzip -t "$apk" assets/dd4/dir_index.txt
           unzip -t "$apk" assets/dd4/exe/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash4.so
@@ -101,6 +103,27 @@ jobs:
           unzip -t "$apk" assets/dd5/dir_index.txt
           unzip -t "$apk" assets/dd5/exe/image.bin
           unzip -t "$apk" lib/arm64-v8a/libdinerdash5.so
+          python3 - "$apk" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+              for tag in ("dd2", "dd3", "dd4", "dd5"):
+                  di = z.read(f"assets/{tag}/dir_index.txt").decode("utf-8")
+                  missing = []
+                  total = 0
+                  for line in di.splitlines():
+                      if not line.startswith("F\t"):
+                          continue
+                      _, rel_dir, fname = line.split("\t", 2)
+                      entry = f"assets/{tag}/assets/{rel_dir}/{fname}" if rel_dir else f"assets/{tag}/assets/{fname}"
+                      total += 1
+                      if entry not in names:
+                          missing.append(entry)
+                  print(f"{tag}: {total} indexed files verified ({len(missing)} missing)")
+                  if missing:
+                      print(f"ERROR: {tag} missing {len(missing)} files in APK, e.g. {missing[:5]}")
+                      sys.exit(1)
+          PY
       - name: Verify DD1 runtime and Level 1
         run: |
           sudo apt-get update -qq

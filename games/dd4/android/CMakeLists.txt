@@ -42,6 +42,7 @@ target_include_directories(dinerdash4 PRIVATE
 )
 
 target_compile_options(dinerdash4 PRIVATE -O2)
+target_compile_definitions(dinerdash4 PRIVATE PG50_ANDROID_LOG)
 target_link_options(dinerdash4 PRIVATE -Wl,-z,max-page-size=16384)
 target_link_libraries(dinerdash4 PRIVATE
     dd4_android_exe

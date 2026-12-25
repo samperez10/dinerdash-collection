@@ -730,9 +730,16 @@ bool dd2_file_call(DD2Process* process, const char* name) {
                 pat = rel;
             }
             if (process->asset_ops && process->asset_ops->opendir) {
+                char alt[PATH_MAX];
                 dirp = process->asset_ops->opendir(process->asset_ops->userdata, dir_rel);
-                is_asset_custom = true;
-                snprintf(path, sizeof(path), "%s", dir_rel);
+                if (!dirp && dedup_asset_rel(dir_rel, alt, sizeof(alt))) {
+                    dirp = process->asset_ops->opendir(process->asset_ops->userdata, alt);
+                    if (dirp) snprintf(dir_rel, sizeof(dir_rel), "%s", alt);
+                }
+                if (dirp) {
+                    is_asset_custom = true;
+                    snprintf(path, sizeof(path), "%s", dir_rel);
+                }
             } else if (process->assets) {
                 char candidate[PATH_MAX];
                 int n = dir_rel[0]

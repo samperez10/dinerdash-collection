@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
             .audio_get_snd_va = 0x0052d190u,
             .audio_update_va = 0x00556c20u,
             .custom_import_call = pg50_import_call,
+            .abort_to_main = pg50_abort_to_main,
         },
         .heap_next = 0x01000000u,
         .sleep_ms_cap = UINT32_MAX,

@@ -8,6 +8,9 @@
 #include <string.h>
 #include <strings.h>
 #include <wctype.h>
+#ifdef PG50_ANDROID_LOG
+#include <android/log.h>
+#endif
 
 enum {
     PG50_WINDOW = 0x5001u,
@@ -436,12 +439,12 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
     }
     if (!strcmp(name, "CreateMutexW") || !strcmp(name, "OpenMutexA")) {
         cpu->last_error = 0;
-        finish(cpu, 3, 0x4000u + ++process->mutex_count);
+        finish(cpu, 3, 0x40000000u + ++process->mutex_count);
         return true;
     }
     if (!strcmp(name, "CreateEventW") || !strcmp(name, "CreateSemaphoreW")) {
         cpu->last_error = 0;
-        finish(cpu, 4, 0x4200u + ++process->mutex_count);
+        finish(cpu, 4, 0x42000000u + ++st->event_count);
         return true;
     }
     if (!strcmp(name, "ReleaseSemaphore")) {
@@ -468,7 +471,7 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
     }
     if (!strcmp(name, "TerminateProcess")) {
         process->quit_posted = true;
-        if (process->exit_jump) longjmp(*process->exit_jump, 1);
+        pg50_abort_to_main(process, 1);
         finish(cpu, 2, 1);
         return true;
     }
@@ -530,7 +533,7 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
             .writable = (fl_protect == 4u || fl_protect == 0x40u),
         };
         cpu->last_error = 0;
-        finish(cpu, 6, 0x4400u + slot_idx);
+        finish(cpu, 6, 0x44000000u + slot_idx);
         return true;
     }
     if (!strcmp(name, "OpenFileMappingA")) {
@@ -543,7 +546,7 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
         uint32_t access = arg(cpu, 1);
         uint32_t off_lo = arg(cpu, 3);
         uint32_t bytes = arg(cpu, 4);
-        uint32_t mi = hmap - 0x4400u;
+        uint32_t mi = hmap - 0x44000000u;
         if (mi >= 64 || !st->maps[mi].active) {
             cpu->last_error = 6;
             finish(cpu, 5, 0);
@@ -674,12 +677,12 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
         return true;
     }
     if (!strcmp(name, "CloseHandle")) {
-        if (first >= 0x4200u && first <= 0x4200u + process->mutex_count) {
+        if (first > 0x42000000u && first <= 0x42000000u + st->event_count) {
             finish(cpu, 1, 1);
             return true;
         }
-        if (first >= 0x4400u && first < 0x4400u + 64u) {
-            st->maps[first - 0x4400u].active = false;
+        if (first >= 0x44000000u && first < 0x44000000u + 64u) {
+            st->maps[first - 0x44000000u].active = false;
             finish(cpu, 1, 1);
             return true;
         }
@@ -714,16 +717,17 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
         return true;
     }
     if (!strcmp(name, "WaitForSingleObject")) {
+        bool is_event = (first > 0x42000000u && first <= 0x42000000u + st->event_count);
         if (pg50_is_worker_active(process) && arg(cpu, 1) > 0) {
             // Yield worker when waiting on a semaphore/event so main thread can proceed.
-            // Only yield on non-mutex waits OR periodically; mutex handles are 0x4001..
+            // Only yield on non-mutex waits OR periodically; mutex handles are 0x40000001..
             uint32_t ms = arg(cpu, 1);
             finish(cpu, 2, 0);
-            if (ms != UINT32_MAX || (first >= 0x4200u && first < 0x4400u))
+            if (ms != UINT32_MAX || is_event)
                 pg50_worker_yield(process);
             return true;
         }
-        if (first >= 0x4200u && first < 0x4400u) {
+        if (is_event) {
             finish(cpu, 2, 0);
             return true;
         }
@@ -1021,7 +1025,10 @@ static bool pg50_user32(DD2Process* process, uint32_t slot, const char* name) {
         char text[512], cap[256];
         utf16_to_utf8(mem, arg(cpu, 1), text, sizeof(text));
         utf16_to_utf8(mem, arg(cpu, 2), cap, sizeof(cap));
-        fprintf(stderr, "DD4 MessageBoxW [%s]: %s\n", cap, text);
+        fprintf(stderr, "PG50 MessageBoxW [%s]: %s\n", cap, text);
+#ifdef PG50_ANDROID_LOG
+        __android_log_print(ANDROID_LOG_WARN, "PG50", "MessageBoxW [%s]: %s", cap, text);
+#endif
         finish(cpu, 4, 1); // IDOK
         return true;
     }

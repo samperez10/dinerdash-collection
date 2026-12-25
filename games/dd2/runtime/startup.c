@@ -42,7 +42,7 @@ uint32_t dd2_now_ms(void) {
 // Each 16-byte header stores the requested size, capacity class, free-list link
 // and owning heap. A zero owner indicates a free block.
 static uint32_t allocate(DD2Process* p, uint32_t owner, uint32_t bytes) {
-    const uint32_t end = 0x0f800000u;
+    const uint32_t end = 0x0ec00000u;
     if (bytes > (1u << 26))
         return 0;
     unsigned bin = 4;
@@ -169,13 +169,13 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
     } else if (!strcmp(name, "CreateMutexA")) {
         // Private, single-instance process.
         cpu->last_error = 0;
-        finish(cpu, 3, 0x4000 + ++process->mutex_count);
+        finish(cpu, 3, 0x40000000u + ++process->mutex_count);
     } else if (!strcmp(name, "CreateEventA")) {
         cpu->last_error = 0;
-        finish(cpu, 4, 0x4000 + ++process->mutex_count);
+        finish(cpu, 4, 0x40000000u + ++process->mutex_count);
     } else if (!strcmp(name, "ReleaseMutex") || !strcmp(name, "CloseHandle")) {
-        finish(cpu, 1, (first > 0x4000 && first <= 0x4000 + process->mutex_count) ||
-                           (first >= 0x4100 && first < 0x4100 + process->worker_count));
+        finish(cpu, 1, (first > 0x40000000u && first <= 0x40000000u + process->mutex_count) ||
+                           (first >= 0x4100u && first < 0x4100u + process->worker_count));
     } else if (!strcmp(name, "GetTimeZoneInformation")) {
         memset(mem + first, 0, 172);
         finish(cpu, 1, 0);
@@ -217,8 +217,8 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
             fprintf(stderr, "guest: %.512s\n", mem + first);
         finish(cpu, 1, 0);
     } else if (!strcmp(name, "WaitForSingleObject")) {
-        if ((first <= 0x4000 || first > 0x4000 + process->mutex_count) &&
-            !(first >= 0x4100 && first < 0x4100 + process->worker_count))
+        if ((first <= 0x40000000u || first > 0x40000000u + process->mutex_count) &&
+            !(first >= 0x4100u && first < 0x4100u + process->worker_count))
             recomp_unimplemented(cpu, slot, "wait on unknown handle");
         finish(cpu, 2, 0);
     } else if (!strcmp(name, "InterlockedExchange")) {
@@ -550,7 +550,9 @@ static void kernel32(DD2Process* process, const char* name, uint32_t slot) {
         finish(cpu, 4, 1);
     } else if (!strcmp(name, "ExitProcess")) {
         process->quit_posted = true;
-        if (process->exit_jump)
+        if (process->cfg.custom_cfg && process->cfg.abort_to_main)
+            process->cfg.abort_to_main(process, 1);
+        else if (process->exit_jump)
             longjmp(*process->exit_jump, 1);
         finish(cpu, 1, 0);
     } else {

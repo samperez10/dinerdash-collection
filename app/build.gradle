@@ -30,7 +30,11 @@ android {
         res.srcDir rootProject.file("inputs/res")
         assets.srcDir rootProject.file('inputs/assets')
     }
-    androidResources { noCompress += ['dcr', 'cct', 'ogg', 'bin'] }
+    androidResources {
+        noCompress += ['dcr', 'cct', 'ogg', 'bin']
+        // Omit default `<dir>_*` exclusion so DD4/DD6 `downloads/_default/` assets are packaged.
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
     externalNativeBuild {
         cmake {
             path rootProject.file('CMakeLists.txt')
