@@ -282,17 +282,20 @@ void dd2_idle(DD2Process* process) {
             click_at(process, 585, 285, &menu_frames, 340); // Click seated table
             click_at(process, 585, 285, &menu_frames, 400); // Click seated table
             click_at(process, 585, 285, &menu_frames, 460); // Click seated table
-            if (menu_frames == 500) {
+            click_at(process, 585, 285, &menu_frames, 520); // Click seated table (deterministic on fast x86_64 CI)
+            click_at(process, 585, 285, &menu_frames, 580); // Click seated table
+            click_at(process, 585, 285, &menu_frames, 640); // Click seated table
+            if (menu_frames == 680) {
                 process->cheats.pending_action = 1u;
                 process->cheats.pending_ticks = 3u;
                 dd2_post_key(process, 0x21u, true);
                 dd2_post_key(process, 0x21u, false);
             }
-            if (menu_frames == 535) {
+            if (menu_frames == 715) {
                 puts("DD4 live cheats playtest completed.");
                 dd2_post_quit(process, 0);
             }
-            if (menu_frames == 575)
+            if (menu_frames == 755)
                 CHECK(0 && "DD4 cheats WM_QUIT did not exit cleanly");
             return;
         }
