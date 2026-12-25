@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import io
 import math
+import struct
 import sys
 from collections import deque
 from pathlib import Path
@@ -296,6 +298,113 @@ def compose_dd4_tile(mainmenu_path: Path) -> Image.Image:
     return paste_badge(tile, num4, target_h=182, shadow_rgb=(18, 8, 36))
 
 
+def extract_pfpk_image(pfp_path: Path, member_name: str) -> Image.Image:
+    """Read a named image entry directly from a PlayFirst PFPK archive."""
+    data = pfp_path.read_bytes()
+    if len(data) < 8 or data[:4] != b"PFPK":
+        raise RuntimeError(f"Not a PFPK archive: {pfp_path}")
+    count = struct.unpack_from("<I", data, 4)[0]
+    off = 8
+    target = member_name.lower()
+    for _ in range(count):
+        nlen = data[off]
+        off += 1
+        name = data[off:off + nlen].decode("latin1")
+        off += nlen
+        foff, sz = struct.unpack_from("<II", data, off)
+        off += 8
+        if name.lower() == target:
+            return Image.open(io.BytesIO(data[foff:foff + sz])).convert("RGBA")
+    raise RuntimeError(f"Entry {member_name!r} not found in {pfp_path}")
+
+
+def render_dd5_numeral() -> Image.Image:
+    """Render a deterministic, 4x-supersampled comic '5' matching DD2/DD3/DD4's PlayFirst badge."""
+    S = 4
+    w, h = 240 * S, 260 * S
+
+    def sc(x: float, y: float) -> tuple[float, float]:
+        return (x * S, y * S)
+
+    poly: list[tuple[float, float]] = []
+    # Top bar left -> right
+    poly.append(sc(58, 34))
+    poly.append(sc(190, 34))
+    poly.append(sc(184, 76))
+    poly.append(sc(102, 76))
+    # Down short stem to waist
+    poly.append(sc(96, 108))
+    # Outer belly sweeping right & down
+    poly += _cubic_bezier(sc(96, 108), sc(158, 96), sc(206, 126), sc(198, 174))
+    # Bottom bowl sweeping left
+    poly += _cubic_bezier(sc(198, 174), sc(190, 232), sc(74, 240), sc(42, 194))
+    # Lower-left comic bevel
+    poly.append(sc(86, 170))
+    # Inner bottom-bowl curve back right & up
+    poly += _cubic_bezier(sc(86, 170), sc(102, 196), sc(146, 194), sc(148, 168))
+    poly += _cubic_bezier(sc(148, 168), sc(150, 142), sc(114, 134), sc(84, 146))
+    # Up outer left stem back to top-left corner
+    poly.append(sc(48, 138))
+    poly.append(sc(58, 34))
+
+    fill_mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(fill_mask).polygon(poly, fill=255)
+
+    outline_r = 9 * S
+    outline_mask = fill_mask.filter(ImageFilter.MaxFilter(outline_r * 2 + 1))
+
+    extrude_mask = Image.new("L", (w, h), 0)
+    extrude_mask.paste(outline_mask, (5 * S, 7 * S))
+
+    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gpx = grad.load()
+    y_top, y_bot = 34 * S, 228 * S
+    for y in range(h):
+        t = max(0.0, min(1.0, (y - y_top) / float(y_bot - y_top)))
+        if t < 0.45:
+            u = t / 0.45
+            r = 255
+            g = int(244 + (196 - 244) * u)
+            b = int(176 + (82 - 176) * u)
+        else:
+            u = (t - 0.45) / 0.55
+            r = int(255 + (236 - 255) * u)
+            g = int(196 + (122 - 196) * u)
+            b = int(82 + (24 - 82) * u)
+        row_col = (r, g, b, 255)
+        for x in range(w):
+            gpx[x, y] = row_col
+
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ext_col = Image.new("RGBA", (w, h), (28, 16, 10, 255))
+    ink_col = Image.new("RGBA", (w, h), (22, 14, 10, 255))
+    canvas.paste(ext_col, (0, 0), extrude_mask)
+    canvas.paste(ink_col, (0, 0), outline_mask)
+    canvas.paste(grad, (0, 0), fill_mask)
+
+    canvas = canvas.rotate(4.0, resample=Image.Resampling.BICUBIC, expand=True)
+    down = canvas.resize((canvas.width // S, canvas.height // S), Image.Resampling.LANCZOS)
+    bbox = down.getbbox()
+    return down.crop(bbox) if bbox else down
+
+
+def compose_dd5_tile(pfp_path: Path) -> Image.Image:
+    """Compose DD5 icon from authentic BOOM! explosion backdrop + Flo charging with burger tray."""
+    bg_src = extract_pfpk_image(pfp_path, "mainmenu/background_explosion.jpg")
+    # Crop centered square showing the dramatic comic explosion cloud & purple sunburst rays
+    bw, bh = bg_src.size
+    side = min(bw, bh)
+    x0 = (bw - side) // 2
+    y0 = max(0, (bh - side) // 2 - 20)
+    bg = bg_src.crop((x0, y0, x0 + side, y0 + side)).resize((512, 512), Image.Resampling.LANCZOS)
+
+    flo_src = extract_pfpk_image(pfp_path, "mainmenu/flo.png")
+    tile = compose_flo_tile(flo_src, bg, crop_y_frac=0.80, target_w_frac=0.94,
+                            offset_x=-10, top_y=18, shadow_rgb=(36, 10, 48))
+    num5 = render_dd5_numeral()
+    return paste_badge(tile, num5, target_h=182, shadow_rgb=(28, 10, 44))
+
+
 def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
                 shadow_rgb: tuple[int, int, int]) -> Image.Image:
     bw = int(round(badge.width * (target_h / badge.height)))
@@ -314,9 +423,9 @@ def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
 
 
 def main() -> int:
-    if len(sys.argv) not in (4, 5, 6):
+    if len(sys.argv) not in (4, 5, 6, 7):
         print(
-            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] [dd4_assets_dir] <res_out_dir>",
+            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] [dd4_assets_dir] [dd5_assets_dir] <res_out_dir>",
             file=sys.stderr,
         )
         return 2
@@ -324,7 +433,8 @@ def main() -> int:
     dd1_game = sys.argv[1]
     dd2_assets = Path(sys.argv[2])
     dd3_assets = Path(sys.argv[3]) if len(sys.argv) >= 5 else None
-    dd4_assets = Path(sys.argv[4]) if len(sys.argv) == 6 else None
+    dd4_assets = Path(sys.argv[4]) if len(sys.argv) >= 6 else None
+    dd5_assets = Path(sys.argv[5]) if len(sys.argv) == 7 else None
     nodpi = Path(sys.argv[-1]) / "drawable-nodpi"
     nodpi.mkdir(parents=True, exist_ok=True)
 
@@ -360,6 +470,11 @@ def main() -> int:
     if dd4_assets is not None:
         tile4 = compose_dd4_tile(dd4_assets / "menu" / "mainmenu.jpg")
         tile4.convert("RGB").save(nodpi / "ic_game_dd4.png", "PNG", optimize=True)
+
+    # DD5: authentic 2010 BOOM! comic explosion + Flo charging with tray
+    if dd5_assets is not None:
+        tile5 = compose_dd5_tile(dd5_assets / "assets.pfp")
+        tile5.convert("RGB").save(nodpi / "ic_game_dd5.png", "PNG", optimize=True)
 
     print(f"Generated authentic port icons in {nodpi}")
     return 0

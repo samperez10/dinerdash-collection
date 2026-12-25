@@ -24,11 +24,13 @@ class LauncherActivity : ComponentActivity() {
     private val dd2Prefs by lazy { getSharedPreferences(DD2Activity.PREFS_NAME, MODE_PRIVATE) }
     private val dd3Prefs by lazy { getSharedPreferences(DD3Activity.PREFS_NAME, MODE_PRIVATE) }
     private val dd4Prefs by lazy { getSharedPreferences(DD4Activity.PREFS_NAME, MODE_PRIVATE) }
+    private val dd5Prefs by lazy { getSharedPreferences(DD5Activity.PREFS_NAME, MODE_PRIVATE) }
 
     private val dd1Save by lazy { File(filesDir, "dinerdash_save/lunchprefs.pref") }
     private val dd2Save by lazy { File(filesDir, "dd2_save/prefs.dat") }
     private val dd3Save by lazy { File(filesDir, "dd3_save/prefs.dat") }
     private val dd4Save by lazy { File(filesDir, "dd4_save/playfirst/dinerdashhometownhero/prefsdb.dat") }
+    private val dd5Save by lazy { File(filesDir, "dd5_save/playfirst/diner-dash-5-boom-collectors/prefsdb.dat") }
 
     private var themeMode by mutableStateOf("System")
     private var featuredId by mutableStateOf("dd2")
@@ -110,6 +112,7 @@ class LauncherActivity : ComponentActivity() {
                     dd2Prefs.edit().putBoolean(DD2Activity.KEY_ASPECT_FILL, enabled).apply()
                     dd3Prefs.edit().putBoolean(DD3Activity.KEY_ASPECT_FILL, enabled).apply()
                     dd4Prefs.edit().putBoolean(DD4Activity.KEY_ASPECT_FILL, enabled).apply()
+                    dd5Prefs.edit().putBoolean(DD5Activity.KEY_ASPECT_FILL, enabled).apply()
                     refreshState()
                 },
                 onDefaultHideCursor = { enabled ->
@@ -118,6 +121,7 @@ class LauncherActivity : ComponentActivity() {
                     dd2Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     dd3Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     dd4Prefs.edit().putBoolean("hide_cursor", enabled).apply()
+                    dd5Prefs.edit().putBoolean("hide_cursor", enabled).apply()
                     refreshState()
                 },
                 onDefaultDragLift = { enabled ->
@@ -126,6 +130,7 @@ class LauncherActivity : ComponentActivity() {
                     dd2Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     dd3Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     dd4Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    dd5Prefs.edit().putBoolean("drag_lift", enabled).apply()
                     refreshState()
                 },
                 onGameAspectFill = { id, enabled ->
@@ -144,7 +149,7 @@ class LauncherActivity : ComponentActivity() {
                     pendingSaveGameId = id
                     val filename = when (id) {
                         "dd1" -> "lunchprefs.pref"
-                        "dd4" -> "prefsdb.dat"
+                        "dd4", "dd5" -> "prefsdb.dat"
                         else -> "prefs.dat"
                     }
                     exportLauncher.launch(filename)
@@ -170,6 +175,7 @@ class LauncherActivity : ComponentActivity() {
                         "dd2" -> DD2Activity::class.java
                         "dd3" -> DD3Activity::class.java
                         "dd4" -> DD4Activity::class.java
+                        "dd5" -> DD5Activity::class.java
                         else -> GameActivity::class.java
                     }
                     startActivity(Intent(this, target))
@@ -187,6 +193,7 @@ class LauncherActivity : ComponentActivity() {
         "dd2" -> dd2Prefs
         "dd3" -> dd3Prefs
         "dd4" -> dd4Prefs
+        "dd5" -> dd5Prefs
         else -> dd1Prefs
     }
 
@@ -194,6 +201,7 @@ class LauncherActivity : ComponentActivity() {
         "dd2" -> dd2Save
         "dd3" -> dd3Save
         "dd4" -> dd4Save
+        "dd5" -> dd5Save
         else -> dd1Save
     }
 
@@ -210,6 +218,7 @@ class LauncherActivity : ComponentActivity() {
         val dd2Exists = dd2Save.exists()
         val dd3Exists = dd3Save.exists()
         val dd4Exists = dd4Save.exists()
+        val dd5Exists = dd5Save.exists()
 
         games = listOf(
             GameEntry(
@@ -274,7 +283,13 @@ class LauncherActivity : ComponentActivity() {
                 subtitle = "BOOM!",
                 year = "2010",
                 iconRes = R.drawable.ic_game_dd5,
-                playable = false
+                playable = true,
+                aspectFill = dd5Prefs.getBoolean(DD5Activity.KEY_ASPECT_FILL, defaults.aspectFill),
+                hideCursor = dd5Prefs.getBoolean("hide_cursor", defaults.hideCursor),
+                dragLift = dd5Prefs.getBoolean("drag_lift", defaults.dragLift),
+                playedMs = preferences.getLong("dd5.played", 0L),
+                savedAtMs = if (dd5Exists) dd5Save.lastModified() else 0L,
+                saveBytes = if (dd5Exists) dd5Save.length() else 0L
             ),
             GameEntry(
                 id = "dd6",

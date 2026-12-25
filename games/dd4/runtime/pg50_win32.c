@@ -284,6 +284,25 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
     }
 
     // Modules & dynamic loading (d3d9.dll!)
+    if (!strcmp(name, "LoadLibraryA")) {
+        const char* lib = first ? (const char*)mem + first : "";
+        if (getenv("DD2_TRACE_IMPORTS"))
+            fprintf(stderr, "loadA: %s\n", lib);
+        if (!strcasecmp(lib, "d3d9.dll") || !strcasecmp(lib, "d3d9")) {
+            cpu->last_error = 0;
+            finish(cpu, 1, st->hmod_d3d9);
+            return true;
+        }
+        return false;
+    }
+    if (!strcmp(name, "GetModuleHandleA") && first) {
+        const char* mod = (const char*)mem + first;
+        if (!strcasecmp(mod, "d3d9.dll") || !strcasecmp(mod, "d3d9")) {
+            finish(cpu, 1, st->hmod_d3d9);
+            return true;
+        }
+        return false;
+    }
     if (!strcmp(name, "LoadLibraryW")) {
         char lib[256];
         utf16_to_utf8(mem, first, lib, sizeof(lib));
@@ -354,6 +373,33 @@ static bool pg50_kernel32(DD2Process* process, uint32_t slot, const char* name) 
                 n++;
         }
         finish(cpu, 1, n);
+        return true;
+    }
+    if (!strcmp(name, "GetVersion")) {
+        finish(cpu, 0, 0x0a280105u); // Windows XP SP2 (5.1.2600)
+        return true;
+    }
+    if (!strcmp(name, "GetUserDefaultLCID")) {
+        finish(cpu, 0, 0x0409u); // en-US
+        return true;
+    }
+    if (!strcmp(name, "IsValidLocale")) {
+        finish(cpu, 2, 1);
+        return true;
+    }
+    if (!strcmp(name, "EnumSystemLocalesA")) {
+        finish(cpu, 2, 1);
+        return true;
+    }
+    if (!strcmp(name, "GetLocaleInfoW")) {
+        uint32_t lctype = arg(cpu, 1) & 0xffffu;
+        uint32_t dst = arg(cpu, 2), cap = arg(cpu, 3);
+        const char* val = "en-US";
+        if (lctype == 0x000eu) val = ".";       // LOCALE_SDECIMAL
+        else if (lctype == 0x000fu) val = ",";  // LOCALE_STHOUSAND
+        else if (lctype == 0x1004u) val = "1252"; // LOCALE_IDEFAULTANSICODEPAGE
+        uint32_t len = utf8_to_utf16(mem, dst, cap, val);
+        finish(cpu, 4, len + 1);
         return true;
     }
     if (!strcmp(name, "GetVersionExW")) {
@@ -757,7 +803,7 @@ static bool pg50_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 4, 0);
         return true;
     }
-    if (!strcmp(name, "CallWindowProcW")) {
+    if (!strcmp(name, "CallWindowProcW") || !strcmp(name, "CallWindowProcA")) {
         uint32_t fn = first;
         uint32_t res = 0;
         if (fn >= 0x400000u && fn < 0x10000000u) {
@@ -823,9 +869,22 @@ static bool pg50_user32(DD2Process* process, uint32_t slot, const char* name) {
         finish(cpu, 4, 1);
         return true;
     }
-    if (!strcmp(name, "SendMessageW")) {
+    if (!strcmp(name, "SendMessageW") || !strcmp(name, "SendMessageA")) {
         uint32_t res = call_wndproc(process, first, arg(cpu, 1), arg(cpu, 2), arg(cpu, 3));
         finish(cpu, 4, res);
+        return true;
+    }
+    if (!strcmp(name, "SetWindowTextW")) {
+        utf16_to_utf8(mem, arg(cpu, 1), process->title, sizeof(process->title));
+        finish(cpu, 2, 1);
+        return true;
+    }
+    if (!strcmp(name, "CreateIconIndirect")) {
+        finish(cpu, 1, 0x5600u + ++st->gdi_count);
+        return true;
+    }
+    if (!strcmp(name, "DestroyIcon")) {
+        finish(cpu, 1, 1);
         return true;
     }
     if (!strcmp(name, "EnumDisplaySettingsW")) {
@@ -1005,9 +1064,30 @@ bool pg50_import_call(DD2Process* process, uint32_t slot, const char* dll, const
         return true;
     }
     if (!strcasecmp(dll, "advapi32.dll")) {
-        if (!strcmp(name, "RegOpenKeyExW")) { finish(cpu, 5, 2); return true; }
+        if (!strcmp(name, "RegOpenKeyExW") || !strcmp(name, "RegOpenKeyExA")) { finish(cpu, 5, 2); return true; }
         if (!strcmp(name, "RegQueryValueExW")) { finish(cpu, 6, 2); return true; }
+        if (!strcmp(name, "RegSetValueExA") || !strcmp(name, "RegSetValueExW")) { finish(cpu, 6, 0); return true; }
         if (!strcmp(name, "RegCloseKey")) { finish(cpu, 1, 0); return true; }
+        return false;
+    }
+    if (!strcasecmp(dll, "oleaut32.dll")) {
+        if (!strcmp(name, "SysAllocString")) {
+            uint32_t n = 0;
+            if (first) { while (mem_rd16(mem, first + 2 * n)) n++; }
+            uint32_t block = dd2_heap_alloc(process, 0x7fff00c0u, 4 + (n + 1) * 2);
+            if (block) {
+                mem_wr32(mem, block, n * 2);
+                if (first && n) memcpy(mem + block + 4, mem + first, n * 2);
+                mem_wr16(mem, block + 4 + n * 2, 0);
+            }
+            finish(cpu, 1, block ? block + 4 : 0);
+            return true;
+        }
+        if (!strcmp(name, "SysFreeString")) {
+            if (first >= 4) dd2_heap_free(process, 0x7fff00c0u, first - 4);
+            finish(cpu, 1, 0);
+            return true;
+        }
         return false;
     }
     if (!strcasecmp(dll, "shell32.dll")) {
@@ -1103,6 +1183,18 @@ bool pg50_import_call(DD2Process* process, uint32_t slot, const char* dll, const
     }
     if (!strcasecmp(dll, "gdi32.dll")) {
         if (!strcmp(name, "CreateCompatibleDC")) { finish(cpu, 1, 0x6200u + ++st->gdi_count); return true; }
+        if (!strcmp(name, "CreateBitmap")) { finish(cpu, 5, 0x6300u + ++st->gdi_count); return true; }
+        if (!strcmp(name, "CreateDIBSection")) {
+            uint32_t pbmi = arg(cpu, 1), ppv = arg(cpu, 3);
+            int32_t w = pbmi ? (int32_t)mem_rd32(mem, pbmi + 4) : 32;
+            int32_t h = pbmi ? (int32_t)mem_rd32(mem, pbmi + 8) : 32;
+            if (w < 0) w = -w; if (h < 0) h = -h;
+            if (!w || w > 2048) w = 32; if (!h || h > 2048) h = 32;
+            uint32_t bits = dd2_heap_alloc(process, 0x7fff00d0u, (uint32_t)(w * h * 4));
+            if (ppv) mem_wr32(mem, ppv, bits);
+            finish(cpu, 6, bits ? (0x6300u + ++st->gdi_count) : 0);
+            return true;
+        }
         if (!strcmp(name, "DeleteDC") || !strcmp(name, "DeleteObject")) { finish(cpu, 1, 1); return true; }
         if (!strcmp(name, "SelectObject")) { finish(cpu, 2, 0x6100u); return true; }
         if (!strcmp(name, "GetDIBits")) { finish(cpu, 7, 0); return true; }
@@ -1112,10 +1204,10 @@ bool pg50_import_call(DD2Process* process, uint32_t slot, const char* dll, const
             finish(cpu, 3, 0);
             return true;
         }
-        if (!strcmp(name, "GetTextMetricsW")) {
+        if (!strcmp(name, "GetTextMetricsW") || !strcmp(name, "GetTextMetricsA")) {
             uint32_t tm = arg(cpu, 1);
             if (tm) {
-                memset(mem + tm, 0, 60);
+                memset(mem + tm, 0, 56);
                 mem_wr32(mem, tm + 0, 16); // tmHeight
                 mem_wr32(mem, tm + 4, 13); // tmAscent
                 mem_wr32(mem, tm + 8, 3);  // tmDescent

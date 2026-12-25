@@ -74,6 +74,8 @@ typedef struct PFGameConfig {
     uint32_t version_ms;
     uint32_t version_ls;
     uint32_t cursor_mgr_va;
+    uint32_t cursor_id_offset;
+    uint32_t app_ptr_va;
     uint32_t audio_worker_entry;
     uint32_t audio_get_app_va;
     uint32_t audio_get_snd_va;

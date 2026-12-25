@@ -19,7 +19,7 @@ enum {
     DEVICE_METHODS = 0x30003000,
     DD_METHODS = 0x30000000,
     SURFACE_METHODS = 0x30001000,
-    HEAP_LIMIT = 0x08000000,
+    HEAP_LIMIT = 0x0f800000,
     PIXEL_BASE = 0x12000000,
     PIXEL_LIMIT = DD2_ARENA_SIZE
 };
@@ -35,6 +35,13 @@ void dd2_display_init(DD2Process* process) {
     object(cpu->mem, DD_OBJECT, DD_TABLE, DD_METHODS);
     mem_wr32(cpu->mem, arg(cpu, 1), DD_OBJECT);
     process->next_pixel = PIXEL_BASE;
+    for (int m = 0; m < 6; m++) {
+        memset(process->transforms[m], 0, sizeof(process->transforms[m]));
+        process->transforms[m][0] = 1.0f;
+        process->transforms[m][5] = 1.0f;
+        process->transforms[m][10] = 1.0f;
+        process->transforms[m][15] = 1.0f;
+    }
     finish(cpu, 4, 0);
 }
 
@@ -64,14 +71,14 @@ static void surface_format(uint8_t* mem, uint32_t addr, const Surface* surface) 
     }
 }
 
-static void describe(uint8_t* mem, uint32_t addr, const Surface* surface) {
+static void describe(uint8_t* mem, uint32_t addr, const Surface* surface, bool locked) {
     memset(mem + addr, 0, 124);
     mem_wr32(mem, addr, 124);
-    mem_wr32(mem, addr + 4, 0x180f);
+    mem_wr32(mem, addr + 4, locked ? 0x180fu : 0x100fu);
     mem_wr32(mem, addr + 8, surface->height);
     mem_wr32(mem, addr + 12, surface->width);
     mem_wr32(mem, addr + 16, pitch(surface));
-    mem_wr32(mem, addr + 36, surface->pixels);
+    mem_wr32(mem, addr + 36, locked ? surface->pixels : 0u);
     surface_format(mem, addr + 72, surface);
     mem_wr32(mem, addr + 104, surface->caps);
 }
@@ -312,6 +319,41 @@ typedef struct {
     uint32_t diffuse, specular;
     float u, v;
 } Vertex;
+
+static void mat4_mul(float out[16], const float a[16], const float b[16]) {
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            out[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] + a[r * 4 + 1] * b[1 * 4 + c] +
+                             a[r * 4 + 2] * b[2 * 4 + c] + a[r * 4 + 3] * b[3 * 4 + c];
+}
+
+static void build_mvp(const DD2Process* p, float mvp[16]) {
+    float wv[16];
+    mat4_mul(wv, p->transforms[1], p->transforms[2]);
+    mat4_mul(mvp, wv, p->transforms[3]);
+}
+
+static Vertex read_vertex(const DD2Process* p, uint32_t fvf, uint32_t addr, const float mvp[16]) {
+    Vertex v;
+    memcpy(&v, p->cpu.mem + addr, sizeof(Vertex));
+    if (fvf == 0x1e2) {
+        float x = v.x, y = v.y, z = v.z;
+        float cx = x * mvp[0] + y * mvp[4] + z * mvp[8] + mvp[12];
+        float cy = x * mvp[1] + y * mvp[5] + z * mvp[9] + mvp[13];
+        float cz = x * mvp[2] + y * mvp[6] + z * mvp[10] + mvp[14];
+        float cw = x * mvp[3] + y * mvp[7] + z * mvp[11] + mvp[15];
+        float rhw = fabsf(cw) > 1e-9f ? 1.0f / cw : 1.0f;
+        float vpx = (float)p->viewport[0];
+        float vpy = (float)p->viewport[1];
+        float vpw = (float)(p->viewport[2] ? p->viewport[2] : p->width);
+        float vph = (float)(p->viewport[3] ? p->viewport[3] : p->height);
+        v.x = vpx + (cx * rhw + 1.0f) * 0.5f * vpw;
+        v.y = vpy + (1.0f - cy * rhw) * 0.5f * vph;
+        v.z = cz * rhw;
+        v.rhw = rhw;
+    }
+    return v;
+}
 
 static inline float edge(Vertex a, Vertex b, float x, float y) {
     return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.y + a.y - a.y);
@@ -649,19 +691,22 @@ static void device_method(DD2Process* process, uint32_t method) {
         break;
     case 25: {
         uint32_t ptype = arg(cpu, 1), fvf = arg(cpu, 2), vaddr = arg(cpu, 3), count = arg(cpu, 4);
+        bool known_fvf = (fvf == 0x1c4 || fvf == 0x1e2);
+        float mvp[16];
+        if (fvf == 0x1e2)
+            build_mvp(process, mvp);
         Surface* bound_tex = process->textures[0] ? lookup(process, process->textures[0]) : NULL;
         if (bound_tex) {
             if (bound_tex->is_textfield) {
                 process->frame_saw_textfield = true;
-                if (fvf == 0x1c4 && count >= 3 && count <= 8 && process->frame_tf_count < DD2_MAX_TEXTFIELDS) {
+                if (known_fvf && count >= 3 && count <= 8 && process->frame_tf_count < DD2_MAX_TEXTFIELDS) {
                     float fx0 = 1e9f, fy0 = 1e9f, fx1 = -1e9f, fy1 = -1e9f;
                     for (uint32_t vi = 0; vi < count; vi++) {
-                        float vx = mem_rd_f32(mem, vaddr + vi * sizeof(Vertex));
-                        float vy = mem_rd_f32(mem, vaddr + vi * sizeof(Vertex) + 4);
-                        if (vx < fx0) fx0 = vx;
-                        if (vx > fx1) fx1 = vx;
-                        if (vy < fy0) fy0 = vy;
-                        if (vy > fy1) fy1 = vy;
+                        Vertex tv = read_vertex(process, fvf, vaddr + vi * sizeof(Vertex), mvp);
+                        if (tv.x < fx0) fx0 = tv.x;
+                        if (tv.x > fx1) fx1 = tv.x;
+                        if (tv.y < fy0) fy0 = tv.y;
+                        if (tv.y > fy1) fy1 = tv.y;
                     }
                     if (fx1 > fx0 && fy1 > fy0) {
                         DD2Rect* r = &process->frame_tf_rects[process->frame_tf_count++];
@@ -677,44 +722,74 @@ static void device_method(DD2Process* process, uint32_t method) {
                 break;
             }
         }
-        if (ptype == 2 && fvf == 0x1c4 && !process->textures[0]) {
-            draw_lines(process, vaddr, count);
+        if (ptype == 2 && known_fvf && !process->textures[0]) {
+            if (fvf == 0x1c4) {
+                draw_lines(process, vaddr, count);
+            } else {
+                Surface* surface = lookup(process, process->render_target);
+                int cx0, cy0, cx1, cy1;
+                viewport_clip(process, surface, &cx0, &cy0, &cx1, &cy1);
+                if (cx0 <= cx1 && cy0 <= cy1) {
+                    bool blend_on = process->render_state[27] != 0;
+                    uint32_t dest_blend = process->render_state[20];
+                    for (uint32_t i = 0; i + 1 < count; i += 2) {
+                        Vertex a = read_vertex(process, fvf, vaddr + i * sizeof(Vertex), mvp);
+                        Vertex b = read_vertex(process, fvf, vaddr + (i + 1) * sizeof(Vertex), mvp);
+                        int x = (int)roundf(a.x), y = (int)roundf(a.y);
+                        int dx = (int)roundf(b.x) - x, dy = (int)roundf(b.y) - y;
+                        int n = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                        for (int step = 0; step < n; step++) {
+                            int px = x + (int)round((double)dx * step / n);
+                            int py = y + (int)round((double)dy * step / n);
+                            if (px < cx0 || px > cx1 || py < cy0 || py > cy1)
+                                continue;
+                            uint32_t dst = surface->pixels + 4 * ((uint32_t)px + (uint32_t)py * surface->width);
+                            mem_wr32(mem, dst, blend_pixel(a.diffuse, mem_rd32(mem, dst), blend_on, dest_blend));
+                        }
+                    }
+                }
+            }
             finish(cpu, 6, 0);
             break;
         }
-        if (ptype == 6 && fvf == 0x1c4 && count >= 3) {
+        if (ptype == 6 && known_fvf && count >= 3) {
             if (count == 4) {
                 Vertex q[4];
-                memcpy(q, mem + vaddr, sizeof(q));
+                for (unsigned i = 0; i < 4; i++)
+                    q[i] = read_vertex(process, fvf, vaddr + i * sizeof(Vertex), mvp);
                 if (draw_quad_fast(process, q)) {
                     finish(cpu, 6, 0);
                     break;
                 }
             }
             Vertex v[3];
-            memcpy(v, mem + vaddr, 2 * sizeof(Vertex));
+            v[0] = read_vertex(process, fvf, vaddr, mvp);
+            v[1] = read_vertex(process, fvf, vaddr + sizeof(Vertex), mvp);
             for (unsigned i = 2; i < count; i++) {
-                memcpy(&v[2], mem + vaddr + i * sizeof(Vertex), sizeof(Vertex));
+                v[2] = read_vertex(process, fvf, vaddr + i * sizeof(Vertex), mvp);
                 triangle(process, v[0], v[1], v[2]);
                 v[1] = v[2];
             }
             finish(cpu, 6, 0);
             break;
         }
-        if (ptype == 4 && fvf == 0x1c4 && count >= 3) {
+        if (ptype == 4 && known_fvf && count >= 3) {
             for (unsigned i = 0; i + 2 < count; i += 3) {
                 Vertex v[3];
-                memcpy(v, mem + vaddr + i * sizeof(Vertex), sizeof(v));
+                v[0] = read_vertex(process, fvf, vaddr + i * sizeof(Vertex), mvp);
+                v[1] = read_vertex(process, fvf, vaddr + (i + 1) * sizeof(Vertex), mvp);
+                v[2] = read_vertex(process, fvf, vaddr + (i + 2) * sizeof(Vertex), mvp);
                 triangle(process, v[0], v[1], v[2]);
             }
             finish(cpu, 6, 0);
             break;
         }
-        if (ptype == 5 && fvf == 0x1c4 && count >= 3) {
+        if (ptype == 5 && known_fvf && count >= 3) {
             Vertex v[3];
-            memcpy(v, mem + vaddr, 2 * sizeof(Vertex));
+            v[0] = read_vertex(process, fvf, vaddr, mvp);
+            v[1] = read_vertex(process, fvf, vaddr + sizeof(Vertex), mvp);
             for (unsigned i = 2; i < count; i++) {
-                memcpy(&v[2], mem + vaddr + i * sizeof(Vertex), sizeof(Vertex));
+                v[2] = read_vertex(process, fvf, vaddr + i * sizeof(Vertex), mvp);
                 triangle(process, v[0], v[1], v[2]);
                 v[0] = v[1];
                 v[1] = v[2];
@@ -724,6 +799,66 @@ static void device_method(DD2Process* process, uint32_t method) {
         }
         fprintf(stderr, "primitive %u FVF %x\n", ptype, fvf);
         recomp_unimplemented(cpu, method, "draw primitive");
+        break;
+    }
+    case 26: { // DrawIndexedPrimitive(this, ptype, fvf, vaddr, vcount, iaddr, icount, flags)
+        uint32_t ptype = arg(cpu, 1), fvf = arg(cpu, 2), vaddr = arg(cpu, 3);
+        uint32_t vcount = arg(cpu, 4), iaddr = arg(cpu, 5), icount = arg(cpu, 6);
+        bool known_fvf = (fvf == 0x1c4 || fvf == 0x1e2);
+        float mvp[16];
+        if (fvf == 0x1e2)
+            build_mvp(process, mvp);
+        Surface* bound_tex = process->textures[0] ? lookup(process, process->textures[0]) : NULL;
+        if (bound_tex && process->hide_cursor && bound_tex->is_cursor) {
+            finish(cpu, 8, 0);
+            break;
+        }
+        if (known_fvf && ptype == 4 && icount >= 3) {
+            for (uint32_t i = 0; i + 2 < icount; i += 3) {
+                uint16_t i0 = mem_rd16(mem, iaddr + i * 2u);
+                uint16_t i1 = mem_rd16(mem, iaddr + (i + 1u) * 2u);
+                uint16_t i2 = mem_rd16(mem, iaddr + (i + 2u) * 2u);
+                if (i0 >= vcount || i1 >= vcount || i2 >= vcount)
+                    continue;
+                Vertex v0 = read_vertex(process, fvf, vaddr + i0 * sizeof(Vertex), mvp);
+                Vertex v1 = read_vertex(process, fvf, vaddr + i1 * sizeof(Vertex), mvp);
+                Vertex v2 = read_vertex(process, fvf, vaddr + i2 * sizeof(Vertex), mvp);
+                triangle(process, v0, v1, v2);
+            }
+            finish(cpu, 8, 0);
+            break;
+        }
+        if (known_fvf && ptype == 5 && icount >= 3) {
+            uint16_t i0 = mem_rd16(mem, iaddr);
+            uint16_t i1 = mem_rd16(mem, iaddr + 2u);
+            Vertex v0 = read_vertex(process, fvf, vaddr + i0 * sizeof(Vertex), mvp);
+            Vertex v1 = read_vertex(process, fvf, vaddr + i1 * sizeof(Vertex), mvp);
+            for (uint32_t i = 2; i < icount; i++) {
+                uint16_t i2 = mem_rd16(mem, iaddr + i * 2u);
+                Vertex v2 = read_vertex(process, fvf, vaddr + i2 * sizeof(Vertex), mvp);
+                triangle(process, v0, v1, v2);
+                v0 = v1;
+                v1 = v2;
+            }
+            finish(cpu, 8, 0);
+            break;
+        }
+        if (known_fvf && ptype == 6 && icount >= 3) {
+            uint16_t i0 = mem_rd16(mem, iaddr);
+            uint16_t i1 = mem_rd16(mem, iaddr + 2u);
+            Vertex v0 = read_vertex(process, fvf, vaddr + i0 * sizeof(Vertex), mvp);
+            Vertex v1 = read_vertex(process, fvf, vaddr + i1 * sizeof(Vertex), mvp);
+            for (uint32_t i = 2; i < icount; i++) {
+                uint16_t i2 = mem_rd16(mem, iaddr + i * 2u);
+                Vertex v2 = read_vertex(process, fvf, vaddr + i2 * sizeof(Vertex), mvp);
+                triangle(process, v0, v1, v2);
+                v1 = v2;
+            }
+            finish(cpu, 8, 0);
+            break;
+        }
+        fprintf(stderr, "indexed primitive %u FVF %x vcount=%u icount=%u\n", ptype, fvf, vcount, icount);
+        recomp_unimplemented(cpu, method, "draw indexed primitive");
         break;
     }
     case 1: // AddRef
@@ -860,7 +995,7 @@ static void display_method(DD2Process* process, uint32_t method) {
     }
     case 8: { // EnumDisplayModes: call the guest's real callback.
         Surface mode = {.width = 800, .height = 600};
-        describe(mem, MODE_DESC, &mode);
+        describe(mem, MODE_DESC, &mode, false);
         uint32_t args[] = {MODE_DESC, arg(cpu, 3)};
         callback(cpu, arg(cpu, 4), 2, args);
         finish(cpu, 5, 0);
@@ -883,10 +1018,15 @@ static void display_method(DD2Process* process, uint32_t method) {
         break;
     case 12: { // GetDisplayMode
         Surface mode = {.width = process->width, .height = process->height};
-        describe(mem, first, &mode);
+        describe(mem, first, &mode, false);
         finish(cpu, 2, 0);
         break;
     }
+    case 15: // GetMonitorFrequency
+        if (first)
+            mem_wr32(mem, first, 60);
+        finish(cpu, 2, 0);
+        break;
     case 22: // WaitForVerticalBlank
         finish(cpu, 3, 0);
         break;
@@ -956,6 +1096,28 @@ static void copy_rect(DD2Process* p, Surface* dst, unsigned x, unsigned y, Surfa
     }
 }
 
+static bool find_dd5_textedit(const uint8_t* mem, uint32_t heap_next, uint32_t win, int depth) {
+    if (depth > 8 || win < 0x00400000u || win + 0x64u > heap_next)
+        return false;
+    uint32_t vt = mem_rd32(mem, win);
+    if ((vt == 0x0067cdc4u || vt == 0x006777acu || vt == 0x00679c84u) && mem_rd8(mem, win + 0x60u) != 0)
+        return true;
+    uint32_t head = mem_rd32(mem, win + 0x0cu);
+    uint32_t count = mem_rd32(mem, win + 0x10u);
+    if (count == 0 || count > 128 || head < 0x00400000u || head + 12u > heap_next)
+        return false;
+    uint32_t cur = mem_rd32(mem, head);
+    for (uint32_t i = 0; i < count && cur != head; i++) {
+        if (cur < 0x00400000u || cur + 12u > heap_next)
+            break;
+        uint32_t child = mem_rd32(mem, cur + 8u);
+        if (find_dd5_textedit(mem, heap_next, child, depth + 1))
+            return true;
+        cur = mem_rd32(mem, cur);
+    }
+    return false;
+}
+
 static void surface_method(DD2Process* process, uint32_t method) {
     CpuContext* cpu = &process->cpu;
     Surface* surface = lookup(process, arg(cpu, 0));
@@ -999,7 +1161,9 @@ static void surface_method(DD2Process* process, uint32_t method) {
             if (src == surface || ex > src->width || ey > src->height || sx > ex || sy > ey ||
                 ex - sx != right - left || ey - sy != bottom - top)
                 recomp_unimplemented(cpu, method, "unsupported copy bounds");
-            if (process->hide_cursor && src->is_cursor) {
+            if (process->hide_cursor &&
+                (src->is_cursor || (process->cfg.custom_cfg && process->cfg.app_ptr_va &&
+                                    src->width <= 64 && src->height <= 64 && src->caps == 0))) {
                 finish(cpu, 6, 0);
                 break;
             }
@@ -1062,14 +1226,41 @@ static void surface_method(DD2Process* process, uint32_t method) {
             surface->pixels = pixels;
         }
         process->text_input_active = process->frame_saw_textfield;
+        // For PFP-packed Playground 5.0 games (DD5), traverse the active TWindow tree
+        // from TApplication -> TApplicationImpl (+0x898 TWindowManager) -> +0x3c (active/modal)
+        // and +0x0c (root window) to detect any focused TTextEdit / TTextEditExtra / TTextEditFB.
+        if (!process->text_input_active && process->cfg.custom_cfg && process->cfg.app_ptr_va) {
+            uint32_t app = mem_rd32(cpu->mem, process->cfg.app_ptr_va);
+            if (app >= 0x00400000u && app + 4u <= process->heap_next) {
+                uint32_t impl = mem_rd32(cpu->mem, app);
+                if (impl >= 0x00400000u && impl + 0x89cu <= process->heap_next) {
+                    uint32_t wm = mem_rd32(cpu->mem, impl + 0x898u);
+                    if (wm >= 0x00400000u && wm + 0x40u <= process->heap_next) {
+                        uint32_t modal = mem_rd32(cpu->mem, wm + 0x3cu);
+                        uint32_t root = mem_rd32(cpu->mem, wm + 0x0cu);
+                        if (find_dd5_textedit(cpu->mem, process->heap_next, modal, 0) ||
+                            find_dd5_textedit(cpu->mem, process->heap_next, root, 0)) {
+                            process->text_input_active = true;
+                            if (process->frame_tf_count == 0) {
+                                process->frame_tf_rects[0] = (DD2Rect){210, 180, 590, 240};
+                                process->frame_tf_count = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // CursorManager singleton (e.g. 0x0045cbd8 in DD2): offset +0x28 holds
         // the active cursor ID (0=arrow, 1=open, 2=grab when holding a customer party).
         // Gate on left mouse button held because PFLib only resets cursor ID on next MouseMove.
         uint32_t cm_va = process->cfg.custom_cfg ? process->cfg.cursor_mgr_va : 0x0045cbd8u;
+        uint32_t cm_off = (process->cfg.custom_cfg && process->cfg.cursor_id_offset)
+                              ? process->cfg.cursor_id_offset
+                              : 0x28u;
         uint32_t cursor_mgr = cm_va ? mem_rd32(cpu->mem, cm_va) : 0u;
         process->dragging_party = ((process->mouse_buttons & 1u) != 0) &&
-                                  cursor_mgr >= 0x01000000u && cursor_mgr + 0x2cu <= process->heap_next &&
-                                  mem_rd32(cpu->mem, cursor_mgr + 0x28u) == 2u;
+                                  cursor_mgr >= 0x01000000u && cursor_mgr + cm_off + 4u <= process->heap_next &&
+                                  mem_rd32(cpu->mem, cursor_mgr + cm_off) == 2u;
         process->tf_count = process->frame_tf_count;
         if (process->tf_count > 0)
             memcpy(process->tf_rects, process->frame_tf_rects, process->tf_count * sizeof(DD2Rect));
@@ -1124,7 +1315,7 @@ static void surface_method(DD2Process* process, uint32_t method) {
         finish(cpu, 2, 0);
         break;
     case 22:
-        describe(cpu->mem, first, surface);
+        describe(cpu->mem, first, surface, false);
         finish(cpu, 2, 0);
         break;
     case 24:
@@ -1148,7 +1339,7 @@ static void surface_method(DD2Process* process, uint32_t method) {
     }
     case 25: { // Lock
         uint32_t out = arg(cpu, 2);
-        describe(cpu->mem, out, surface);
+        describe(cpu->mem, out, surface, true);
         if (first) {
             uint32_t x = mem_rd32(cpu->mem, first), y = mem_rd32(cpu->mem, first + 4);
             uint32_t right = mem_rd32(cpu->mem, first + 8), bottom = mem_rd32(cpu->mem, first + 12);

@@ -42,7 +42,7 @@ uint32_t dd2_now_ms(void) {
 // Each 16-byte header stores the requested size, capacity class, free-list link
 // and owning heap. A zero owner indicates a free block.
 static uint32_t allocate(DD2Process* p, uint32_t owner, uint32_t bytes) {
-    const uint32_t end = 0x08000000;
+    const uint32_t end = 0x0f800000u;
     if (bytes > (1u << 26))
         return 0;
     unsigned bin = 4;
