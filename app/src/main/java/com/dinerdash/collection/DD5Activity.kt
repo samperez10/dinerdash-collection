@@ -272,6 +272,11 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
                 override fun onAddCash() {
                     if (nativeLoaded && gameStarted && sessionId != 0L && cheatsEnabled) {
                         nativeTriggerCheatAction(sessionId, ACTION_ADD_CASH)
+                        android.widget.Toast.makeText(
+                            this@DD5Activity,
+                            "+$10,000 shop cash added (open Shop to spend)",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
                 override fun onExitToLauncher() {

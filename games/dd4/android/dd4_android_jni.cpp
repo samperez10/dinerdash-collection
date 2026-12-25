@@ -72,7 +72,6 @@ static inline void applyCheatFlags(DD2Process* proc, int mask) {
     proc->cheats.instant_refills = (mask & (1 << 3)) != 0;
     proc->cheats.double_score = (mask & (1 << 4)) != 0;
     proc->cheats.unlock_all = (mask & (1 << 5)) != 0;
-    proc->cheats.cheat_mode = (mask & (1 << 6)) != 0;
 }
 
 static inline int64_t steadyNowMs() {
@@ -820,11 +819,13 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
                 break;
             case InputEv::Kind::TriggerCheatAction:
                 if (ev.a == 1) {
-                    process->cheats.cheat_mode = true;
+                    process->cheats.pending_action = 1u;
+                    process->cheats.pending_ticks = 3u;
                     dd2_post_key(process, 0x21u, true);
                     dd2_post_key(process, 0x21u, false);
                 } else if (ev.a == 2) {
-                    process->cheats.cheat_mode = true;
+                    process->cheats.pending_action = 2u;
+                    process->cheats.pending_ticks = 3u;
                     dd2_post_key(process, 0x22u, true);
                     dd2_post_key(process, 0x22u, false);
                 }
@@ -1044,6 +1045,11 @@ void dd2_present(DD2Process* process, const Surface* surface) {
 
 void dd2_idle(DD2Process* process) {
     auto& b = bridge();
+    if (process->msg_count == 0u && process->cheats.pending_ticks > 0u) {
+        if (--process->cheats.pending_ticks == 0u) {
+            process->cheats.pending_action = 0u;
+        }
+    }
     const int mask =
         (process->text_input_active ? kUiTextInput : 0) |
         (process->dragging_party ? kUiDraggingParty : 0);

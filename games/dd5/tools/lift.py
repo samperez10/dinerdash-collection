@@ -45,7 +45,8 @@ def main() -> None:
         0x004C25E0,  # TScoreManager::AddTipScore (2x Score & Tips)
         0x004CABE0,  # GetNumUnlockedLevels (Unlock All)
         0x00484590,  # GetEndlessUnlocked (Unlock All)
-        0x004C7190,  # IsCheatModeEnabled (Built-in PlayFirst Cheats + Cash)
+        0x004C6890,  # GetIntSetting (Clean dd5_cheats_cash injection without modal hang)
+        0x004C7190,  # IsCheatModeEnabled (Caller-scoped Win Level + Lua CheatsEnabled)
     }
     result = lift_module(
         exe,

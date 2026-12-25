@@ -93,7 +93,9 @@ typedef struct DD2CheatFlags {
     bool instant_refills;
     bool double_score;
     bool unlock_all;
-    bool cheat_mode;
+    uint8_t pending_action;     // 0=none, 1=win_level, 2=unlock_closet
+    uint8_t pending_ticks;      // auto-expires after idle pumps so dev hotkeys never stay armed
+    int32_t bonus_cash;         // DD5: accumulated +$10,000 shop cash (injected via dd5_cheats_cash)
     uint32_t hit_freeze_patience;
     uint32_t hit_turbo_flo;
     uint32_t hit_instant_cook;

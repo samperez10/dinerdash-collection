@@ -219,6 +219,23 @@ void dd2_idle(DD2Process* process) {
                 saw_drag_release = true;
             save_audit_frame("07_level1_seated", mem, &last_surface);
             process->hide_cursor = true;
+        } else if (process->cheats.double_score) {
+            // Live cheat gameplay verification: dismiss tutorial, click seated table (485,435)
+            // so Flo walks over (Turbo Flo) & takes order (2x Score), then fire scoped Win Level.
+            if (dt == 465) click_at(process, 705, 515); // Skip Tutorial
+            else if (dt == 490) click_at(process, 305, 328); // Confirm Yes ("Are you sure you want to skip the tutorial?")
+            else if (dt == 580) click_at(process, 485, 435); // Click seated table
+            else if (dt == 680) click_at(process, 485, 435); // Click seated table
+            else if (dt == 780) click_at(process, 485, 435); // Click seated table
+            else if (dt == 880) click_at(process, 485, 435); // Click seated table
+            else if (dt == 930) {
+                process->cheats.pending_action = 1u;
+                process->cheats.pending_ticks = 3u;
+                dd2_post_key(process, 0x21u, true);
+                dd2_post_key(process, 0x21u, false);
+            } else if (dt == 970) {
+                dd2_post_quit(process, 0);
+            }
         } else if (dt == 475) {
             save_audit_frame("08_level1_hidecursor", mem, &last_surface);
             process->hide_cursor = false;
@@ -300,11 +317,22 @@ void dd2_idle(DD2Process* process) {
 }
 
 static void fake_add_score_dd6(CpuContext* ctx) {
+    uint32_t action = mem_rd32(ctx->mem, ctx->esp + 8u);
+    int32_t pts = (int32_t)mem_rd32(ctx->mem, ctx->ecx + 0x3cu + action * 4u);
     uint32_t score_va = ctx->ecx + 4u;
     int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
-    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + 100));
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + pts));
     (void)pop32(ctx);
     ctx->esp += 16u;
+}
+
+static void fake_add_tip_dd6(CpuContext* ctx) {
+    int32_t pts = (int32_t)mem_rd32(ctx->mem, ctx->ecx + 0x38u);
+    uint32_t score_va = ctx->ecx + 4u;
+    int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + pts));
+    (void)pop32(ctx);
+    ctx->esp += 12u;
 }
 
 static void verify_dd6_cheat_hooks(DD2Process* p) {
@@ -317,7 +345,6 @@ static void verify_dd6_cheat_hooks(DD2Process* p) {
     p->cheats.instant_cook = true;
     p->cheats.instant_refills = true;
     p->cheats.double_score = true;
-    p->cheats.cheat_mode = true;
 
     // 1. Freeze patience (TParty::LoseHeart ret 0xc, returns al=1)
     cpu->esp = 0x000ff000u;
@@ -332,34 +359,56 @@ static void verify_dd6_cheat_hooks(DD2Process* p) {
     CHECK(!recomp_cheat_hook(cpu, 0x004AA1A0u, NULL));
     CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
 
-    // 3. Instant cook (TOven::Update [esp+4] *= 20.0f)
+    // 3. Instant cook (TOven::Update clamped min(dt*12, 0.5f))
     cpu->ecx = obj;
     mem_wr8(cpu->mem, obj + 0x70u, 1u);
     mem_wr8(cpu->mem, obj + 0x71u, 1u);
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
     CHECK(!recomp_cheat_hook(cpu, 0x00449C00u, NULL));
-    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) == 0.5f && p->cheats.hit_instant_cook == 1u);
 
-    // 4. Instant refills (TDrinkStation::Update [esp+4] *= 20.0f)
-    mem_wr8(cpu->mem, obj + 0x50u, 1u);
+    // 4. Instant refills (TDrinkStation::Update idle guard [ecx+0x50] + clamped min(dt*12, 0.5f))
+    mem_wr8(cpu->mem, obj + 0x50u, 0u);
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
     CHECK(!recomp_cheat_hook(cpu, 0x00428860u, NULL));
-    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_refills == 1u);
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) == 0.1f && p->cheats.hit_instant_refills == 0u);
+    mem_wr8(cpu->mem, obj + 0x50u, 1u);
+    CHECK(!recomp_cheat_hook(cpu, 0x00428860u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) == 0.5f && p->cheats.hit_instant_refills == 1u);
 
-    // 5. 2x Score & Tips (TScoreManager::AddActionScore)
+    // 5. 2x Score & Tips (pre-doubles base points/tip and restores table)
     mem_wr32(cpu->mem, obj + 4u, 500u);
+    mem_wr32(cpu->mem, obj + 0x3cu + 4u * 4u, 100u);
+    mem_wr32(cpu->mem, obj + 0x38u, 50u);
     cpu->ecx = obj;
     cpu->esp = 0x000ff000u;
-    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 4u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
     CHECK(recomp_cheat_hook(cpu, 0x004C3410u, fake_add_score_dd6));
-    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && mem_rd32(cpu->mem, obj + 0x3cu + 4u * 4u) == 100u &&
+          cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C37B0u, fake_add_tip_dd6));
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 800u && mem_rd32(cpu->mem, obj + 0x38u) == 50u &&
+          cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 2u);
 
-    // 6. Built-in cheat mode (IsCheatModeEnabled ret 0)
-    cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);
+    // 6. Caller-scoped IsCheatModeEnabled (blocks Main Menu editors & mismatched actions)
+    p->cheats.pending_action = 1u;
+    p->cheats.pending_ticks = 2u;
+    cpu->esp = 0x000ff000u; push32(cpu, 0x0048955fu); // Main Menu editors -> MUST stay false
+    CHECK(!recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
+    cpu->esp = 0x000ff000u; push32(cpu, 0x0043ec8cu); // Closet caller when Win Level armed -> false
+    CHECK(!recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
+    cpu->esp = 0x000ff000u; push32(cpu, 0x00452ef5u); // Gameplay Win Level caller -> true
     CHECK(recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
     CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && p->cheats.hit_cheat_mode == 1u);
+    p->cheats.pending_action = 2u;
+    cpu->esp = 0x000ff000u; push32(cpu, 0x00452ef5u); // Gameplay Win caller when Closet armed -> false!
+    CHECK(!recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
+    cpu->esp = 0x000ff000u; push32(cpu, 0x0043ec8cu); // Flo's Closet caller -> true
+    CHECK(recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && p->cheats.hit_cheat_mode == 2u);
 
     memset(&p->cheats, 0, sizeof(p->cheats));
     *cpu = saved;
@@ -453,24 +502,26 @@ int main(int argc, char** argv) {
         run_mode = 5;
         process.test_graphics = true;
         boot(&process, argv[2]);
-    } else if (argc == 4 && !strcmp(argv[1], "--cheats")) {
+    } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--cheats")) {
         verify_dd6_cheat_hooks(&process);
         run_mode = 3;
         process.test_graphics = true;
         process.save_dir = argv[3];
+        if (argc == 5) audit_dir = argv[4];
         process.cheats.freeze_patience = true;
         process.cheats.turbo_flo = true;
         process.cheats.instant_cook = true;
         process.cheats.instant_refills = true;
         process.cheats.double_score = true;
-        process.cheats.cheat_mode = true;
         char prefs_path[1024];
         snprintf(prefs_path, sizeof(prefs_path), "%s/playfirst/dinerdash4flothroughtime/prefs.dat", argv[3]);
         remove(prefs_path);
         boot(&process, argv[2]);
         printf("DD6 live cheat hits: turbo=%u score=%u cheat_mode=%u\n",
                process.cheats.hit_turbo_flo, process.cheats.hit_double_score, process.cheats.hit_cheat_mode);
-        CHECK(process.cheats.hit_double_score > 0u || process.cheats.hit_turbo_flo > 0u || process.cheats.hit_cheat_mode > 0u);
+        CHECK(process.cheats.hit_turbo_flo > 0u);
+        CHECK(process.cheats.hit_double_score > 0u);
+        CHECK(process.cheats.hit_cheat_mode > 0u);
         puts("DD6 cheats verification passed.");
     } else {
         fprintf(stderr, "Usage: %s --boot|--display|--playtest|--audit2|--audio|--cheats <assets_dir> ...\n", argv[0]);

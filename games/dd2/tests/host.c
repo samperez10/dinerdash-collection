@@ -553,8 +553,10 @@ void dd2_idle(DD2Process* process) {
 }
 
 static void fake_add_score_dd2(CpuContext* ctx) {
+    uint32_t action = mem_rd32(ctx->mem, ctx->esp + 4u);
+    int32_t pts = (int32_t)mem_rd32(ctx->mem, ctx->ecx + 0x28u + action * 4u);
     int32_t cur = (int32_t)mem_rd32(ctx->mem, ctx->ecx);
-    mem_wr32(ctx->mem, ctx->ecx, (uint32_t)(cur + 100));
+    mem_wr32(ctx->mem, ctx->ecx, (uint32_t)(cur + pts));
     (void)pop32(ctx);
     ctx->esp += 12u;
 }
@@ -584,7 +586,7 @@ static void verify_dd2_cheat_hooks(DD2Process* p) {
     CHECK(!recomp_cheat_hook(cpu, 0x0042AB80u, NULL));
     CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
 
-    // 3. Instant cook (TOrder::Update [esp+4] *= 20.0f only while cooking)
+    // 3. Instant cook (TOrder::Update clamped min(dt*12, 0.5f) only while cooking)
     cpu->ecx = obj;
     mem_wr8(cpu->mem, obj + 0x34u, 1u);
     mem_wr_f32(cpu->mem, obj + 0x48u, 1.0f);
@@ -592,22 +594,25 @@ static void verify_dd2_cheat_hooks(DD2Process* p) {
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
     CHECK(!recomp_cheat_hook(cpu, 0x00414500u, NULL));
-    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) == 0.5f && p->cheats.hit_instant_cook == 1u);
 
-    // 4. Instant refills (TDrinkStation::Update [esp+4] *= 20.0f)
+    // 4. Instant refills (TDrinkStation::Update clamped min(dt*12, 0.5f))
     mem_wr8(cpu->mem, obj + 0x44u, 1u);
     cpu->esp = 0x000ff000u;
-    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.02f); push32(cpu, 0xdeadbeefu);
     CHECK(!recomp_cheat_hook(cpu, 0x0040D240u, NULL));
-    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_refills == 1u);
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 0.23f && mem_rd_f32(cpu->mem, cpu->esp + 4u) <= 0.5f &&
+          p->cheats.hit_instant_refills == 1u);
 
-    // 5. 2x Score & Tips (TScoreManager::AddScore)
+    // 5. 2x Score & Tips (TScoreManager::AddScore pre-doubles base points & restores table)
     mem_wr32(cpu->mem, obj, 500u);
+    mem_wr32(cpu->mem, obj + 0x28u + 2u * 4u, 100u);
     cpu->ecx = obj;
     cpu->esp = 0x000ff000u;
-    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 2u); push32(cpu, 0xdeadbeefu);
     CHECK(recomp_cheat_hook(cpu, 0x00430660u, fake_add_score_dd2));
-    CHECK(mem_rd32(cpu->mem, obj) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+    CHECK(mem_rd32(cpu->mem, obj) == 700u && mem_rd32(cpu->mem, obj + 0x28u + 2u * 4u) == 100u &&
+          cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
 
     // 6. Unlock all levels & bonus
     cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);

@@ -70,7 +70,6 @@ static inline void applyCheatFlags(DD2Process* proc, int mask) {
     proc->cheats.instant_refills = (mask & (1 << 3)) != 0;
     proc->cheats.double_score = (mask & (1 << 4)) != 0;
     proc->cheats.unlock_all = (mask & (1 << 5)) != 0;
-    proc->cheats.cheat_mode = (mask & (1 << 6)) != 0;
 }
 
 static inline int64_t steadyNowMs() {

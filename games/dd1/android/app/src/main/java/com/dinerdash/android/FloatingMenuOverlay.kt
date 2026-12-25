@@ -399,7 +399,7 @@ class FloatingMenuOverlay(
                 }.also { section.addView(it.view, rowLp()) }
             }
             if (capabilities.winLevelAction) {
-                rowWinLevel = ActionRow("Win current level") {
+                rowWinLevel = ActionRow("Win level (in-game)") {
                     callbacks.onWinLevel()
                     close()
                 }.also { section.addView(it.view, rowLp()) }
@@ -411,13 +411,13 @@ class FloatingMenuOverlay(
                 }.also { section.addView(it.view, rowLp()) }
             }
             if (capabilities.unlockOutfitsAction) {
-                rowUnlockOutfits = ActionRow("Unlock closet outfits") {
+                rowUnlockOutfits = ActionRow("Unlock outfits (in Closet)") {
                     callbacks.onUnlockOutfits()
                     close()
                 }.also { section.addView(it.view, rowLp()) }
             }
             if (capabilities.addCashAction) {
-                rowAddCash = ActionRow("Add $10,000 cash") {
+                rowAddCash = ActionRow("Add +$10,000 shop cash") {
                     callbacks.onAddCash()
                     close()
                 }.also { section.addView(it.view, rowLp()) }

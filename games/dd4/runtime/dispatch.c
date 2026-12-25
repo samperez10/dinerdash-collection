@@ -5,6 +5,12 @@
 
 void dd4_exe_dispatch(CpuContext*, uint32_t);
 
+static inline float dd4_fast_dt(float dt) {
+    if (dt <= 0.0f) return dt;
+    float fast = dt * 12.0f;
+    return fast > 0.5f ? 0.5f : fast;
+}
+
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) {
     DD2Process* p = (DD2Process*)ctx;
     DD2CheatFlags* c = &p->cheats;
@@ -31,45 +37,64 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
             mem_rd8(ctx->mem, ctx->ecx + 0x71u) != 0) {
             c->hit_instant_cook++;
             float dt = mem_rd_f32(ctx->mem, ctx->esp + 4u);
-            mem_wr_f32(ctx->mem, ctx->esp + 4u, dt * 20.0f);
+            mem_wr_f32(ctx->mem, ctx->esp + 4u, dd4_fast_dt(dt));
         }
         return false;
-    case 0x00736410u: // TDrinkStation::Update (ret 8, float dt at [esp+4])
-        if (c->instant_refills && ctx->ecx) {
+    case 0x00736410u: // TDrinkStation::Update (ret 8, float dt at [esp+4], refilling flag at [ecx+0x50])
+        if (c->instant_refills && ctx->ecx && mem_rd8(ctx->mem, ctx->ecx + 0x50u) != 0) {
             c->hit_instant_refills++;
             float dt = mem_rd_f32(ctx->mem, ctx->esp + 4u);
-            mem_wr_f32(ctx->mem, ctx->esp + 4u, dt * 20.0f);
+            mem_wr_f32(ctx->mem, ctx->esp + 4u, dd4_fast_dt(dt));
         }
         return false;
     case 0x006B1350u: // TPodium::Update (ret 8, float dt at [esp+4])
         if (c->instant_refills && ctx->ecx && mem_rd8(ctx->mem, ctx->ecx + 0xbdu) != 0) {
             c->hit_instant_refills++;
             float dt = mem_rd_f32(ctx->mem, ctx->esp + 4u);
-            mem_wr_f32(ctx->mem, ctx->esp + 4u, dt * 20.0f);
+            mem_wr_f32(ctx->mem, ctx->esp + 4u, dd4_fast_dt(dt));
         }
         return false;
-    case 0x0069B850u: // TScoreManager::AddTipScore
-    case 0x0069BD00u: // TScoreManager::AddActionScore
+    case 0x0069B850u: // TScoreManager::AddTipScore (base tip at [ecx + 0x38])
         if (c->double_score && ctx->ecx) {
-            uint32_t player = mem_rd32(ctx->mem, ctx->esp + 4u);
-            if (player >= 4u) player = 0u;
-            uint32_t score_va = ctx->ecx + 4u + player * 4u;
-            int32_t before = (int32_t)mem_rd32(ctx->mem, score_va);
-            orig(ctx);
-            int32_t after = (int32_t)mem_rd32(ctx->mem, score_va);
-            if (after > before) {
+            uint32_t pt_va = ctx->ecx + 0x38u;
+            int32_t base = (int32_t)mem_rd32(ctx->mem, pt_va);
+            if (base > 0 && base < 1000000) {
+                mem_wr32(ctx->mem, pt_va, (uint32_t)(base * 2));
                 c->hit_double_score++;
-                mem_wr32(ctx->mem, score_va, (uint32_t)(after + (after - before)));
+                orig(ctx);
+                mem_wr32(ctx->mem, pt_va, (uint32_t)base);
+                return true;
             }
-            return true;
         }
         return false;
-    case 0x0068D680u: // IsCheatModeEnabled (ret 0)
-        if (c->cheat_mode) {
-            c->hit_cheat_mode++;
-            ctx->eax = 1u;
-            (void)pop32(ctx);
-            return true;
+    case 0x0069BD00u: // TScoreManager::AddActionScore (base points at [ecx + action*4 + 0x3c])
+        if (c->double_score && ctx->ecx) {
+            uint32_t action = mem_rd32(ctx->mem, ctx->esp + 8u);
+            if (action < 24u) {
+                uint32_t pt_va = ctx->ecx + 0x3cu + action * 4u;
+                int32_t base = (int32_t)mem_rd32(ctx->mem, pt_va);
+                if (base > 0 && base < 1000000) {
+                    mem_wr32(ctx->mem, pt_va, (uint32_t)(base * 2));
+                    c->hit_double_score++;
+                    orig(ctx);
+                    mem_wr32(ctx->mem, pt_va, (uint32_t)base);
+                    return true;
+                }
+            }
+        }
+        return false;
+    case 0x0068D680u: // IsCheatModeEnabled (ret 0) — caller-scoped to avoid Main Menu editors & cross-screen side effects
+        if (c->pending_ticks > 0u) {
+            uint32_t caller = mem_rd32(ctx->mem, ctx->esp);
+            bool allow =
+                (c->pending_action == 1u && caller == 0x0070f675u) || // Gameplay Win Level (VK_PRIOR)
+                (c->pending_action == 2u && caller == 0x0071a254u);   // Flo's Closet Unlock (VK_NEXT)
+            if (allow) {
+                c->hit_cheat_mode++;
+                ctx->eax = 1u;
+                (void)pop32(ctx);
+                return true;
+            }
         }
         return false;
     default:

@@ -5,6 +5,12 @@
 void dd2_exe_dispatch(CpuContext*, uint32_t);
 void dd2_dll_dispatch(CpuContext*, uint32_t);
 
+static inline float dd2_fast_dt(float dt) {
+    if (dt <= 0.0f) return dt;
+    float fast = dt * 12.0f;
+    return fast > 0.5f ? 0.5f : fast;
+}
+
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) {
     DD2Process* p = (DD2Process*)ctx;
     DD2CheatFlags* c = &p->cheats;
@@ -32,7 +38,7 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
             if (elapsed < dur) {
                 c->hit_instant_cook++;
                 float dt = mem_rd_f32(ctx->mem, ctx->esp + 4u);
-                mem_wr_f32(ctx->mem, ctx->esp + 4u, dt * 20.0f);
+                mem_wr_f32(ctx->mem, ctx->esp + 4u, dd2_fast_dt(dt));
             }
         }
         return false;
@@ -40,20 +46,23 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         if (c->instant_refills && ctx->ecx && mem_rd8(ctx->mem, ctx->ecx + 0x44u) != 0) {
             c->hit_instant_refills++;
             float dt = mem_rd_f32(ctx->mem, ctx->esp + 4u);
-            mem_wr_f32(ctx->mem, ctx->esp + 4u, dt * 20.0f);
+            mem_wr_f32(ctx->mem, ctx->esp + 4u, dd2_fast_dt(dt));
         }
         return false;
-    case 0x00430660u: // TScoreManager::AddScore (score at [ecx+0])
+    case 0x00430660u: // TScoreManager::AddScore (base points table at [ecx + action*4 + 0x28])
         if (c->double_score && ctx->ecx) {
-            uint32_t score_va = ctx->ecx;
-            int32_t before = (int32_t)mem_rd32(ctx->mem, score_va);
-            orig(ctx);
-            int32_t after = (int32_t)mem_rd32(ctx->mem, score_va);
-            if (after > before) {
-                c->hit_double_score++;
-                mem_wr32(ctx->mem, score_va, (uint32_t)(after + (after - before)));
+            uint32_t action = mem_rd32(ctx->mem, ctx->esp + 4u);
+            if (action < 16u) {
+                uint32_t pt_va = ctx->ecx + 0x28u + action * 4u;
+                int32_t base = (int32_t)mem_rd32(ctx->mem, pt_va);
+                if (base > 0 && base < 1000000) {
+                    mem_wr32(ctx->mem, pt_va, (uint32_t)(base * 2));
+                    c->hit_double_score++;
+                    orig(ctx);
+                    mem_wr32(ctx->mem, pt_va, (uint32_t)base);
+                    return true;
+                }
             }
-            return true;
         }
         return false;
     case 0x00431E30u: // GetNumUnlockedLevels (ret 0)

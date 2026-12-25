@@ -246,31 +246,57 @@ void dd2_idle(DD2Process* process) {
     menu_frames++;
 }
 
+static uint32_t fake_orig_calls_dd5 = 0;
+
 static void fake_add_score_dd5(CpuContext* ctx) {
+    uint32_t action = mem_rd32(ctx->mem, ctx->esp + 8u);
+    int32_t pts = (int32_t)mem_rd32(ctx->mem, ctx->ecx + 0xb4u + action * 4u);
     uint32_t score_va = ctx->ecx + 4u;
     int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
-    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + 100));
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + pts));
     (void)pop32(ctx);
     ctx->esp += 16u;
+}
+
+static void fake_add_tip_dd5(CpuContext* ctx) {
+    int32_t pts = (int32_t)mem_rd32(ctx->mem, ctx->ecx + 0xa4u);
+    uint32_t score_va = ctx->ecx + 4u;
+    int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + pts));
+    (void)pop32(ctx);
+    ctx->esp += 12u;
+}
+
+static void fake_ret8_dd5(CpuContext* ctx) {
+    fake_orig_calls_dd5++;
+    ctx->eax = 3u;
+    (void)pop32(ctx);
+    ctx->esp += 8u;
+}
+
+static void fake_ret4_dd5(CpuContext* ctx) {
+    fake_orig_calls_dd5++;
+    ctx->eax = 0u;
+    (void)pop32(ctx);
+    ctx->esp += 4u;
 }
 
 static void verify_dd5_cheat_hooks(DD2Process* p) {
     CpuContext* cpu = &p->cpu;
     CpuContext saved = *cpu;
     uint32_t obj = 0x00080000u;
-    memset(cpu->mem + obj, 0, 0x100u);
+    memset(cpu->mem + obj, 0, 0x200u);
     p->cheats.freeze_patience = true;
     p->cheats.turbo_flo = true;
     p->cheats.instant_cook = true;
     p->cheats.double_score = true;
     p->cheats.unlock_all = true;
-    p->cheats.cheat_mode = true;
 
-    // 1. Freeze patience (TParty::LoseHeart ret 0xc)
+    // 1. Freeze patience (TParty::LoseHeart ret 0xc, returns al=1)
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); push32(cpu, 1u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
     CHECK(recomp_cheat_hook(cpu, 0x0049BE40u, NULL));
-    CHECK(cpu->esp == 0x000ff000u && p->cheats.hit_freeze_patience == 1u);
+    CHECK(cpu->esp == 0x000ff000u && cpu->eax == 1u && p->cheats.hit_freeze_patience == 1u);
 
     // 2. Turbo Flo (TPath::Advance [esp+0x14] *= 2.0f)
     cpu->esp = 0x000ff000u;
@@ -279,35 +305,70 @@ static void verify_dd5_cheat_hooks(DD2Process* p) {
     CHECK(!recomp_cheat_hook(cpu, 0x004A8CC0u, NULL));
     CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
 
-    // 3. Instant cook (TOven::Update [esp+4] *= 20.0f)
+    // 3. Instant cook (TOven::Update clamped min(dt*12, 0.5f))
     cpu->ecx = obj;
     mem_wr8(cpu->mem, obj + 0xd8u, 1u);
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
     CHECK(!recomp_cheat_hook(cpu, 0x0043E750u, NULL));
-    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) == 0.5f && p->cheats.hit_instant_cook == 1u);
 
-    // 4. 2x Score & Tips (TScoreManager::AddActionScore)
+    // 4. 2x Score & Tips (pre-doubles base points/tip and restores table)
     mem_wr32(cpu->mem, obj + 4u, 500u);
+    mem_wr32(cpu->mem, obj + 0xb4u + 3u * 4u, 100u);
+    mem_wr32(cpu->mem, obj + 0xa4u, 50u);
     cpu->ecx = obj;
     cpu->esp = 0x000ff000u;
-    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 3u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
     CHECK(recomp_cheat_hook(cpu, 0x004C1730u, fake_add_score_dd5));
-    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && mem_rd32(cpu->mem, obj + 0xb4u + 3u * 4u) == 100u &&
+          cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C25E0u, fake_add_tip_dd5));
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 800u && mem_rd32(cpu->mem, obj + 0xa4u) == 50u &&
+          cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 2u);
 
-    // 5. Unlock all levels (ret 8) & endless (ret 4)
+    // 5. Unlock all levels (runs orig for ~TString & returns 10 per venue) & endless (returns 1)
+    fake_orig_calls_dd5 = 0;
     cpu->esp = 0x000ff000u;
     push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
-    CHECK(recomp_cheat_hook(cpu, 0x004CABE0u, NULL));
-    CHECK(cpu->eax == 50u && cpu->esp == 0x000ff000u);
+    CHECK(recomp_cheat_hook(cpu, 0x004CABE0u, fake_ret8_dd5));
+    CHECK(cpu->eax == 10u && cpu->esp == 0x000ff000u && fake_orig_calls_dd5 == 1u);
     push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
-    CHECK(recomp_cheat_hook(cpu, 0x00484590u, NULL));
-    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u);
+    CHECK(recomp_cheat_hook(cpu, 0x00484590u, fake_ret4_dd5));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && fake_orig_calls_dd5 == 2u);
 
-    // 6. Built-in cheat mode (IsCheatModeEnabled ret 0)
-    cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);
+    // 6. Clean dd5_cheats_cash injection via GetIntSetting (0x004C6890) without DisplayDialog hang
+    p->cheats.bonus_cash = 20000;
+    uint32_t rep_cash = obj + 0x180u;
+    uint32_t str_cash = obj + 0x190u;
+    uint32_t rep_other = obj + 0x1b0u;
+    uint32_t str_other = obj + 0x1c0u;
+    strcpy((char*)(cpu->mem + str_cash), "dd5_cheats_cash");
+    mem_wr32(cpu->mem, rep_cash, str_cash);
+    strcpy((char*)(cpu->mem + str_other), "music_volume");
+    mem_wr32(cpu->mem, rep_other, str_other);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, rep_cash); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C6890u, fake_ret8_dd5));
+    CHECK(cpu->eax == 20003u && cpu->esp == 0x000ff000u && fake_orig_calls_dd5 == 3u);
+    push32(cpu, 0u); push32(cpu, rep_other); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C6890u, fake_ret8_dd5));
+    CHECK(cpu->eax == 3u && cpu->esp == 0x000ff000u && fake_orig_calls_dd5 == 4u);
+
+    // 7. Caller-scoped IsCheatModeEnabled (blocks broken TCashCheatKeyboardListener & Map DB overwrite)
+    cpu->esp = 0x000ff000u; push32(cpu, 0x004e5903u); // TCashCheatKeyboardListener -> MUST stay false!
+    CHECK(!recomp_cheat_hook(cpu, 0x004C7190u, NULL));
+    cpu->esp = 0x000ff000u; push32(cpu, 0x0048505cu); // Map DB overwrite / 'Z' -> MUST stay false!
+    CHECK(!recomp_cheat_hook(cpu, 0x004C7190u, NULL));
+    cpu->esp = 0x000ff000u; push32(cpu, 0x004c97cau); // Lua CheatsEnabled() when bonus_cash > 0 -> true
     CHECK(recomp_cheat_hook(cpu, 0x004C7190u, NULL));
-    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && p->cheats.hit_cheat_mode == 1u);
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u);
+    p->cheats.pending_action = 1u;
+    p->cheats.pending_ticks = 2u;
+    cpu->esp = 0x000ff000u; push32(cpu, 0x00449b3eu); // Gameplay Win Level -> true
+    CHECK(recomp_cheat_hook(cpu, 0x004C7190u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u);
 
     memset(&p->cheats, 0, sizeof(p->cheats));
     *cpu = saved;
@@ -409,7 +470,7 @@ int main(int argc, char** argv) {
         process.cheats.instant_cook = true;
         process.cheats.double_score = true;
         process.cheats.unlock_all = true;
-        process.cheats.cheat_mode = true;
+        process.cheats.bonus_cash = 10000;
         char db_path[1024];
         snprintf(db_path, sizeof(db_path), "%s/playfirst/diner-dash-5-boom-collectors/prefsdb.dat", argv[3]);
         remove(db_path);

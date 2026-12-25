@@ -800,12 +800,23 @@ void DirectorEngine::setTurboFlo(bool enabled) {
 
 void DirectorEngine::setDoubleScore(bool enabled) {
     doubleScore_ = enabled;
-    lastLevelScore_ = -1;
+    if (enabled && currentModeName() == "play") {
+        LVal g = vm_.getGlobal(vm_.internSymbol("glob"));
+        if (g.type == LVal::Type::Instance) {
+            LVal mgrs = vm_.getObjProp(g, vm_.internSymbol("managers"));
+            LVal gm = vm_.getObjProp(mgrs, vm_.internSymbol("game"));
+            if (gm.type == LVal::Type::Instance) {
+                lastLevelScore_ = vm_.getObjProp(gm, vm_.internSymbol("levelScore")).toInt();
+                return;
+            }
+        }
+    }
+    lastLevelScore_ = 0;
 }
 
 void DirectorEngine::applyRuntimeCheatsTick() {
     if (currentModeName() != "play") {
-        lastLevelScore_ = -1;
+        lastLevelScore_ = 0;
         return;
     }
     if (!freezePatience_ && !turboFlo_ && !instantCook_ && !doubleScore_) {
