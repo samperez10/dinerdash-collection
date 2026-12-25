@@ -67,6 +67,10 @@ static inline Xmm xmm_load(const uint8_t* mem, uint32_t address, size_t bytes) {
     return value;
 }
 
+static inline void xmm_store(uint8_t* mem, uint32_t address, Xmm value, size_t bytes) {
+    memcpy(mem + address, &value, bytes);
+}
+
 static inline uint32_t xmm_byte_mask(Xmm value) {
     uint32_t mask = 0;
     for (int i = 0; i < 16; ++i)
@@ -83,6 +87,23 @@ static inline int32_t xmm_to_i32(const CpuContext* ctx, double value) {
     }
     if (!(value >= -2147483648.0 && value < 2147483648.0)) return INT32_MIN;
     return (int32_t)value;
+}
+
+static inline int32_t xmm_trunc_to_i32(double value) {
+    double t = trunc(value);
+    if (!(t >= -2147483648.0 && t < 2147483648.0)) return INT32_MIN;
+    return (int32_t)t;
+}
+
+static inline double xmm_sqrt_f64(double value) {
+    if (value < 0.0) {
+        volatile uint64_t ind = UINT64_C(0xfff8000000000000);
+        uint64_t bits = ind;
+        double out;
+        memcpy(&out, &bits, 8);
+        return out;
+    }
+    return sqrt(value);
 }
 
 /* Runtime dispatch & trap callbacks */

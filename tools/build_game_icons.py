@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build authentic 512x512 game identity icons from retail DD1, DD2 & DD3 assets into inputs/res."""
+"""Build authentic 512x512 game identity icons from retail DD1, DD2, DD3 & DD4 assets into inputs/res."""
 
 from __future__ import annotations
 
@@ -214,6 +214,88 @@ def render_dd3_numeral() -> Image.Image:
     return down.crop(bbox) if bbox else down
 
 
+def render_dd4_numeral() -> Image.Image:
+    """Render a deterministic, 4x-supersampled comic '4' matching DD2/DD3's PlayFirst badge."""
+    S = 4
+    w, h = 240 * S, 260 * S
+
+    def sc(x: float, y: float) -> tuple[float, float]:
+        return (x * S, y * S)
+
+    # Bold, chunky closed-counter PlayFirst-style '4'
+    outer = [
+        sc(132, 32), sc(184, 32), sc(184, 146), sc(212, 146),
+        sc(212, 188), sc(184, 188), sc(184, 228), sc(134, 228),
+        sc(134, 188), sc(30, 188), sc(30, 144),
+    ]
+    hole = [
+        sc(134, 84), sc(84, 146), sc(134, 146),
+    ]
+
+    fill_mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(fill_mask)
+    d.polygon(outer, fill=255)
+    d.polygon(hole, fill=0)
+
+    outline_r = 9 * S
+    outline_mask = fill_mask.filter(ImageFilter.MaxFilter(outline_r * 2 + 1))
+
+    extrude_mask = Image.new("L", (w, h), 0)
+    extrude_mask.paste(outline_mask, (5 * S, 7 * S))
+
+    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gpx = grad.load()
+    y_top, y_bot = 32 * S, 228 * S
+    for y in range(h):
+        t = max(0.0, min(1.0, (y - y_top) / float(y_bot - y_top)))
+        if t < 0.45:
+            u = t / 0.45
+            r = 255
+            g = int(244 + (196 - 244) * u)
+            b = int(176 + (82 - 176) * u)
+        else:
+            u = (t - 0.45) / 0.55
+            r = int(255 + (236 - 255) * u)
+            g = int(196 + (122 - 196) * u)
+            b = int(82 + (24 - 82) * u)
+        row_col = (r, g, b, 255)
+        for x in range(w):
+            gpx[x, y] = row_col
+
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ext_col = Image.new("RGBA", (w, h), (28, 16, 10, 255))
+    ink_col = Image.new("RGBA", (w, h), (22, 14, 10, 255))
+    canvas.paste(ext_col, (0, 0), extrude_mask)
+    canvas.paste(ink_col, (0, 0), outline_mask)
+    canvas.paste(grad, (0, 0), fill_mask)
+
+    canvas = canvas.rotate(4.0, resample=Image.Resampling.BICUBIC, expand=True)
+    down = canvas.resize((canvas.width // S, canvas.height // S), Image.Resampling.LANCZOS)
+    bbox = down.getbbox()
+    return down.crop(bbox) if bbox else down
+
+
+def compose_dd4_tile(mainmenu_path: Path) -> Image.Image:
+    """Compose DD4 icon from authentic twilight fireworks + Flo & Grandma in the pink convertible."""
+    src = Image.open(mainmenu_path).convert("RGBA")
+    # Crop a 460x460 square framing twilight fireworks above and Flo + Grandma + pink convertible below
+    crop = src.crop((95, 78, 555, 538)).resize((512, 512), Image.Resampling.LANCZOS)
+    # Subtle warm vignette toward edges so the bright pink car & '4' badge pop at launcher sizes
+    vig = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    vpx = vig.load()
+    for y in range(512):
+        dy = (y - 246.0) / 256.0
+        for x in range(512):
+            dx = (x - 256.0) / 256.0
+            d = math.hypot(dx, dy)
+            if d > 0.72:
+                a = int(min(96.0, ((d - 0.72) / 0.70) ** 1.6 * 120.0))
+                vpx[x, y] = (18, 10, 38, a)
+    tile = Image.alpha_composite(crop, vig)
+    num4 = render_dd4_numeral()
+    return paste_badge(tile, num4, target_h=182, shadow_rgb=(18, 8, 36))
+
+
 def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
                 shadow_rgb: tuple[int, int, int]) -> Image.Image:
     bw = int(round(badge.width * (target_h / badge.height)))
@@ -232,21 +314,18 @@ def paste_badge(tile: Image.Image, badge: Image.Image, target_h: int,
 
 
 def main() -> int:
-    if len(sys.argv) not in (4, 5):
+    if len(sys.argv) not in (4, 5, 6):
         print(
-            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] <res_out_dir>",
+            f"Usage: {sys.argv[0]} <dd1_game_dir> <dd2_assets_dir> [dd3_assets_dir] [dd4_assets_dir] <res_out_dir>",
             file=sys.stderr,
         )
         return 2
 
     dd1_game = sys.argv[1]
     dd2_assets = Path(sys.argv[2])
-    if len(sys.argv) == 5:
-        dd3_assets = Path(sys.argv[3])
-        nodpi = Path(sys.argv[4]) / "drawable-nodpi"
-    else:
-        dd3_assets = None
-        nodpi = Path(sys.argv[3]) / "drawable-nodpi"
+    dd3_assets = Path(sys.argv[3]) if len(sys.argv) >= 5 else None
+    dd4_assets = Path(sys.argv[4]) if len(sys.argv) == 6 else None
+    nodpi = Path(sys.argv[-1]) / "drawable-nodpi"
     nodpi.mkdir(parents=True, exist_ok=True)
 
     # DD1: authentic 2004 GameLab flo_win on coral-red diner diamond backdrop
@@ -276,6 +355,11 @@ def main() -> int:
         num3 = render_dd3_numeral()
         tile3 = paste_badge(tile3, num3, target_h=182, shadow_rgb=(8, 28, 40))
         tile3.convert("RGB").save(nodpi / "ic_game_dd3.png", "PNG", optimize=True)
+
+    # DD4: authentic 2007 Hometown Hero twilight fireworks + Flo & Grandma in the pink convertible
+    if dd4_assets is not None:
+        tile4 = compose_dd4_tile(dd4_assets / "menu" / "mainmenu.jpg")
+        tile4.convert("RGB").save(nodpi / "ic_game_dd4.png", "PNG", optimize=True)
 
     print(f"Generated authentic port icons in {nodpi}")
     return 0

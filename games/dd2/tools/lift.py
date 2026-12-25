@@ -226,7 +226,12 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
     func_entries.update(eh_unwinds)
     func_entries.update(eh_catches)
 
-    # .rdata / .data / .data1 pointers into .text (vtables, function tables, callbacks)
+    # Collect speculative .rdata / .data / .data1 pointers into .text (vtables, callbacks),
+    # split into Phase 2a (aligned/padded entries like vtable methods) and Phase 2b (unaligned
+    # CRT callbacks), both run AFTER Phase 1 so accidental constants (e.g. "RES\0" = 0x00534552)
+    # can never corrupt real instructions mid-opcode.
+    data_ptr_hi: Set[int] = set()
+    data_ptr_lo: Set[int] = set()
     for sec in pe.sections:
         sname = sec.Name.rstrip(b"\x00")
         if sname in (b".rdata", b".data", b".data1"):
@@ -236,17 +241,17 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
                 if text_lo <= val < text_hi:
                     toff = val - text_lo
                     prev = tdata[toff - 1] if toff > 0 else 0xCC
+                    prev_is_ret_n = toff >= 3 and tdata[toff - 3] == 0xC2 and tdata[toff - 1] == 0x00
                     b0 = tdata[toff]
-                    # Filter out accidental constants (e.g. floats/colors) that land mid-block
-                    is_likely_entry = (
-                        prev in (0x00, 0xCC, 0x90, 0xC3, 0xC2)
-                        or (val & 0xF) == 0
+                    if (
+                        prev in (0xCC, 0x90, 0xC3)
+                        or prev_is_ret_n
                         or tdata[toff : toff + 3] == b"\x55\x8b\xec"
                         or tdata[toff : toff + 2] == b"\xff\x25"
-                        or b0 in (0x55, 0x56, 0x57, 0x53, 0x51, 0x68, 0x6A, 0x83, 0x81, 0x8B, 0xA1, 0xB0, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC7, 0x32, 0x33, 0x31, 0xD9, 0xE8, 0xE9)
-                    )
-                    if is_likely_entry:
-                        func_entries.add(val)
+                    ):
+                        data_ptr_hi.add(val)
+                    elif b0 in (0x55, 0x56, 0x57, 0x53, 0x51, 0x68, 0x6A, 0x83, 0x81, 0x8B, 0xA1, 0xB0, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC7, 0x32, 0x33, 0x31, 0xD9, 0xE8, 0xE9):
+                        data_ptr_lo.add(val)
 
     # EH stubs: mov eax, FuncInfo; jmp __CxxFrameHandler (either rel32 or FF 25 [iat])
     eh_stubs: Set[int] = set()
@@ -282,7 +287,10 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
     visited_starts: Set[int] = set()
     work: List[int] = sorted(func_entries)
 
-    insns_by_addr: Dict[int, capstone.CsInsn] = {}
+    insn_size = bytearray(text_size)
+    # Compact branch metadata for collect_function_blocks:
+    # kind: 1=jmp (target>=0 if direct imm else -1), 2=jcc/loop (target), 3=terminator
+    branch_info: Dict[int, Tuple[int, int]] = {}
     jump_tables_by_jmp_va: Dict[int, Tuple[int, List[int], int]] = {}
     jump_tables: Dict[int, List[int]] = {}
 
@@ -316,127 +324,207 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
                 add_seed(t, is_func=False)
         return targets
 
-    while work:
-        pc = work.pop()
-        if not (text_lo <= pc < text_hi) or pc in visited_starts:
-            continue
-        rel = pc - text_lo
-        if code_mask[rel] or data_mask[rel]:
-            continue
-        visited_starts.add(pc)
+    def run_worklist() -> None:
+        while work:
+            pc = work.pop()
+            if not (text_lo <= pc < text_hi) or pc in visited_starts:
+                continue
+            rel = pc - text_lo
+            if code_mask[rel] or data_mask[rel]:
+                continue
+            visited_starts.add(pc)
 
-        recent: List[capstone.CsInsn] = []
-        cur = pc
-        while text_lo <= cur < text_hi:
-            roff = cur - text_lo
-            if code_mask[roff] or data_mask[roff]:
-                break
-            dec = list(md.disasm(tdata[roff : min(roff + 64, text_size)], cur, count=1))
-            if not dec:
-                break
-            insn = dec[0]
-            if roff + insn.size > text_size:
-                break
-            for k in range(insn.size):
-                code_mask[roff + k] = 1
-            insns_by_addr[insn.address] = insn
-            recent.append(insn)
-            if len(recent) > 8:
-                recent.pop(0)
+            recent: List[capstone.CsInsn] = []
+            cur = pc
+            while text_lo <= cur < text_hi:
+                roff = cur - text_lo
+                if code_mask[roff] or data_mask[roff]:
+                    break
+                dec = list(md.disasm(tdata[roff : min(roff + 64, text_size)], cur, count=1))
+                if not dec:
+                    break
+                insn = dec[0]
+                if roff + insn.size > text_size:
+                    break
+                for k in range(insn.size):
+                    code_mask[roff + k] = 1
+                insn_size[roff] = insn.size
+                recent.append(insn)
+                if len(recent) > 8:
+                    recent.pop(0)
 
-            m = insn.mnemonic
-            for op in insn.operands:
-                if op.type == cx86.X86_OP_IMM:
-                    imm = op.imm & 0xFFFFFFFF
-                    if text_lo <= imm < text_hi:
-                        if m == "call":
-                            add_seed(imm, is_func=True)
-                        elif m.startswith("j") or m in ("loop", "loope", "loopne"):
-                            add_seed(imm, is_func=False)
-                        else:
-                            off_imm = imm - text_lo
-                            prev = tdata[off_imm - 1] if imm > text_lo else 0xCC
-                            b0 = tdata[off_imm]
-                            is_prologue = (
-                                tdata[off_imm : off_imm + 3] == b"\x55\x8b\xec"
-                                or b0 in (0x55, 0x6A, 0x83, 0x81, 0xA1, 0x56, 0x53, 0x57, 0x8B, 0xC3, 0xC2, 0xD9, 0xDD, 0x33, 0x31, 0xB8, 0xE9)
-                            )
-                            prev_is_ret_n = (off_imm >= 3 and tdata[off_imm - 3] == 0xC2 and tdata[off_imm - 1] == 0x00)
-                            if (
-                                prev in (0xCC, 0x90, 0xC3)
-                                or prev_is_ret_n
-                                or imm in eh_stubs
-                                or (m in ("push", "mov") and is_prologue)
-                            ):
+                m = insn.mnemonic
+                if m == "jmp":
+                    tgt = (
+                        insn.operands[0].imm & 0xFFFFFFFF
+                        if insn.operands and insn.operands[0].type == cx86.X86_OP_IMM
+                        else -1
+                    )
+                    branch_info[insn.address] = (1, tgt)
+                elif m in JCC_PRED or m in ("jecxz", "loop", "loope", "loopne"):
+                    branch_info[insn.address] = (2, insn.operands[0].imm & 0xFFFFFFFF)
+                elif m in ("ret", "retn", "retf", "repz ret", "int3", "ud2", "iretd", "hlt"):
+                    branch_info[insn.address] = (3, -1)
+                for op in insn.operands:
+                    if op.type == cx86.X86_OP_IMM:
+                        imm = op.imm & 0xFFFFFFFF
+                        if text_lo <= imm < text_hi:
+                            if m == "call":
                                 add_seed(imm, is_func=True)
-
-            if m == "jmp" and insn.operands:
-                op0 = insn.operands[0]
-                if op0.type == cx86.X86_OP_MEM:
-                    disp = op0.mem.disp & 0xFFFFFFFF
-                    if op0.mem.base == 0 and op0.mem.index == 0 and disp in iat_map:
-                        pass
-                    elif op0.mem.scale == 4 and text_lo <= disp < text_hi:
-                        # MSVC memmove indexes the last entry of an eight-way
-                        # backward copy table with the negated dword count.
-                        offset = insn.address - text_lo
-                        if (op0.mem.index == cx86.X86_REG_ECX
-                                and tdata[offset - 2:offset] == b"\xf7\xd9"
-                                and disp >= text_lo + 28):
-                            tgts = read_jump_table(disp - 28, max_entries=8)
-                            bias = -7
-                        else:
-                            tgts = read_jump_table(disp)
-                            bias = 0
-                        if not tgts and text_lo <= disp + 4 < text_hi:
-                            tgts = read_jump_table(disp + 4)
-                            bias = 1
-                        if not tgts and text_lo <= disp - 16 < text_hi:
-                            cand = read_jump_table(disp - 16, max_entries=4)
-                            if len(cand) == 4:
-                                tgts = cand
-                                bias = -4
-                        if tgts:
-                            jump_tables_by_jmp_va[insn.address] = (disp, tgts, bias)
-                    elif op0.mem.scale == 4 and rdata_lo <= disp < rdata_hi:
-                        roff_t = disp - image_base
-                        tgts = []
-                        for k in range(256):
-                            if roff_t + (k + 1) * 4 > len(img):
-                                break
-                            tgt = struct.unpack_from("<I", img, roff_t + k * 4)[0]
-                            if text_lo <= tgt < text_hi:
-                                tgts.append(tgt)
-                                add_seed(tgt, is_func=False)
+                            elif m.startswith("j") or m in ("loop", "loope", "loopne"):
+                                add_seed(imm, is_func=False)
                             else:
-                                break
-                        if tgts:
-                            jump_tables_by_jmp_va[insn.address] = (disp, tgts, 0)
-                elif op0.type == cx86.X86_OP_REG:
-                    for prev_i in reversed(recent[:-1]):
-                        if prev_i.mnemonic == "mov" and len(prev_i.operands) == 2:
-                            pop1 = prev_i.operands[1]
-                            if pop1.type == cx86.X86_OP_MEM and pop1.mem.scale == 4:
-                                disp = pop1.mem.disp & 0xFFFFFFFF
-                                if text_lo <= disp < text_hi:
-                                    tgts = read_jump_table(disp)
-                                    if tgts:
-                                        for t in tgts:
-                                            func_entries.add(t)
+                                off_imm = imm - text_lo
+                                prev = tdata[off_imm - 1] if imm > text_lo else 0xCC
+                                b0 = tdata[off_imm]
+                                is_prologue = (
+                                    tdata[off_imm : off_imm + 3] == b"\x55\x8b\xec"
+                                    or b0 in (0x55, 0x6A, 0x83, 0x81, 0xA1, 0x56, 0x53, 0x57, 0x8B, 0xC3, 0xC2, 0xD9, 0xDD, 0x33, 0x31, 0xB8, 0xE9)
+                                )
+                                prev_is_ret_n = (off_imm >= 3 and tdata[off_imm - 3] == 0xC2 and tdata[off_imm - 1] == 0x00)
+                                if (
+                                    prev in (0xCC, 0x90, 0xC3)
+                                    or prev_is_ret_n
+                                    or imm in eh_stubs
+                                    or (m in ("push", "mov") and is_prologue)
+                                ):
+                                    add_seed(imm, is_func=True)
+
+                if m == "jmp" and insn.operands:
+                    op0 = insn.operands[0]
+                    if op0.type == cx86.X86_OP_MEM:
+                        disp = op0.mem.disp & 0xFFFFFFFF
+                        if op0.mem.base == 0 and op0.mem.index == 0 and disp in iat_map:
+                            pass
+                        elif op0.mem.scale == 4 and text_lo <= disp < text_hi:
+                            # MSVC memmove indexes the last entry of an eight-way
+                            # backward copy table with the negated dword count.
+                            offset = insn.address - text_lo
+                            if (op0.mem.index == cx86.X86_REG_ECX
+                                    and tdata[offset - 2:offset] == b"\xf7\xd9"
+                                    and disp >= text_lo + 28):
+                                tgts = read_jump_table(disp - 28, max_entries=8)
+                                bias = -7
+                            else:
+                                tgts = read_jump_table(disp)
+                                bias = 0
+                            if not tgts and text_lo <= disp + 4 < text_hi:
+                                tgts = read_jump_table(disp + 4)
+                                bias = 1
+                            if not tgts and text_lo <= disp - 16 < text_hi:
+                                cand = read_jump_table(disp - 16, max_entries=4)
+                                if len(cand) == 4:
+                                    tgts = cand
+                                    bias = -4
+                            if tgts:
+                                jump_tables_by_jmp_va[insn.address] = (disp, tgts, bias)
+                        elif op0.mem.scale == 4 and rdata_lo <= disp < rdata_hi:
+                            roff_t = disp - image_base
+                            tgts = []
+                            for k in range(256):
+                                if roff_t + (k + 1) * 4 > len(img):
                                     break
+                                tgt = struct.unpack_from("<I", img, roff_t + k * 4)[0]
+                                if text_lo <= tgt < text_hi:
+                                    tgts.append(tgt)
+                                    add_seed(tgt, is_func=False)
+                                else:
+                                    break
+                            if tgts:
+                                jump_tables_by_jmp_va[insn.address] = (disp, tgts, 0)
+                    elif op0.type == cx86.X86_OP_REG:
+                        for prev_i in reversed(recent[:-1]):
+                            if prev_i.mnemonic == "mov" and len(prev_i.operands) == 2:
+                                pop1 = prev_i.operands[1]
+                                if pop1.type == cx86.X86_OP_MEM and pop1.mem.scale == 4:
+                                    disp = pop1.mem.disp & 0xFFFFFFFF
+                                    if text_lo <= disp < text_hi:
+                                        tgts = read_jump_table(disp)
+                                        if tgts:
+                                            for t in tgts:
+                                                func_entries.add(t)
+                                        break
 
-            if m in ("ret", "retn", "retf", "jmp", "int3", "ud2", "iretd", "hlt"):
-                break
-            cur = insn.address + insn.size
+                if m in ("ret", "retn", "retf", "repz ret", "jmp", "int3", "ud2", "iretd", "hlt"):
+                    break
+                cur = insn.address + insn.size
 
-    func_entries = {va for va in func_entries if va in insns_by_addr}
+    # Phase 1: high-confidence code reachable from OEP, seeds, EH tables, and thunks.
+    run_worklist()
+
+    BAD_SPEC_MNEMS = {
+        "les", "lds", "into", "aam", "aad", "daa", "das", "aaa", "aas",
+        "in", "out", "insb", "insw", "insd", "outsb", "outsw", "outsd",
+        "cli", "sti", "hlt", "iretd", "retf", "lcall", "ljmp", "ud2", "enter",
+        "bound", "arpl", "salc",
+    }
+    SEG_REGS = {
+        cx86.X86_REG_CS, cx86.X86_REG_DS, cx86.X86_REG_ES,
+        cx86.X86_REG_SS, cx86.X86_REG_FS, cx86.X86_REG_GS,
+    }
+
+    def is_clean_speculative(start_va: int) -> bool:
+        cur = start_va
+        for _ in range(24):
+            if not (text_lo <= cur < text_hi):
+                return False
+            r = cur - text_lo
+            if data_mask[r]:
+                return False
+            if code_mask[r]:
+                return insn_size[r] > 0  # Clean merge onto instruction boundary
+            dec = list(md.disasm(tdata[r : min(r + 16, text_size)], cur, count=1))
+            if not dec:
+                return False
+            ins = dec[0]
+            if r + ins.size > text_size:
+                return False
+            for k in range(1, ins.size):
+                if code_mask[r + k] or data_mask[r + k]:
+                    return False
+            m = ins.mnemonic
+            if m in BAD_SPEC_MNEMS:
+                return False
+            if m in ("pop", "push") and ins.operands and ins.operands[0].type == cx86.X86_OP_REG and ins.operands[0].reg in SEG_REGS:
+                return False
+            if m in ("call", "jmp") and ins.operands and ins.operands[0].type == cx86.X86_OP_IMM:
+                tgt = ins.operands[0].imm & 0xFFFFFFFF
+                if not (text_lo <= tgt < text_hi):
+                    return False
+            if m in ("ret", "retn", "repz ret", "jmp", "int3"):
+                return True
+            cur = ins.address + ins.size
+        return True
+
+    # Phase 2a (padded vtables/prologues) then Phase 2b (unaligned CRT callbacks),
+    # processed in ascending address order one candidate at a time so each real function
+    # claims its entire CFG in code_mask before any higher-address constant is tested.
+    for is_lo, candidates in ((False, data_ptr_hi), (True, data_ptr_lo)):
+        for val in sorted(candidates):
+            rel = val - text_lo
+            if data_mask[rel]:
+                continue
+            if code_mask[rel]:
+                if insn_size[rel] > 0:
+                    func_entries.add(val)
+                continue
+            if not is_clean_speculative(val):
+                continue
+            func_entries.add(val)
+            if val not in visited_starts:
+                work.append(val)
+                run_worklist()
+
+    func_entries = {va for va in func_entries if text_lo <= va < text_hi and insn_size[va - text_lo] > 0}
 
     return {
         "oep": oep_va,
         "text_lo": text_lo,
         "text_hi": text_hi,
+        "tdata": tdata,
         "iat_map": iat_map,
-        "insns": insns_by_addr,
+        "insn_size": insn_size,
+        "branch_info": branch_info,
         "func_entries": func_entries,
         "jump_tables_by_jmp_va": jump_tables_by_jmp_va,
     }
@@ -444,7 +532,10 @@ def discover_image(pe: pefile.PE, seeds: Set[int]) -> dict:
 
 def collect_function_blocks(
     entry: int,
-    insns: Dict[int, capstone.CsInsn],
+    text_lo: int,
+    text_hi: int,
+    insn_size: bytearray,
+    branch_info: Dict[int, Tuple[int, int]],
     func_entries: Set[int],
     jump_tables_by_jmp_va: Dict[int, Tuple[int, List[int], int]],
     iat_map: Dict[int, Tuple[str, str, str]],
@@ -454,60 +545,76 @@ def collect_function_blocks(
     work: List[int] = [entry]
     visited_heads: Set[int] = set()
 
+    def has_insn(va: int) -> bool:
+        return text_lo <= va < text_hi and insn_size[va - text_lo] > 0
+
     while work:
         pc = work.pop()
-        if pc in visited_heads or pc not in insns:
+        if pc in visited_heads or not has_insn(pc):
             continue
         if pc != entry and pc in func_entries:
             continue
         visited_heads.add(pc)
 
         cur = pc
-        while cur in insns:
+        while has_insn(cur):
             if cur != entry and cur in func_entries:
                 break
             if cur in owned:
                 break
-            insn = insns[cur]
             owned.add(cur)
-            m = insn.mnemonic
-            nxt = insn.address + insn.size
+            nxt = cur + insn_size[cur - text_lo]
+            binfo = branch_info.get(cur)
 
-            if m == "jmp":
-                if insn.address in jump_tables_by_jmp_va:
-                    _, tgts, _ = jump_tables_by_jmp_va[insn.address]
+            if binfo is None:
+                cur = nxt
+            elif binfo[0] == 1:
+                if cur in jump_tables_by_jmp_va:
+                    _, tgts, _ = jump_tables_by_jmp_va[cur]
                     for t in tgts:
-                        if t in insns and (t == entry or t not in func_entries):
+                        if has_insn(t) and (t == entry or t not in func_entries):
                             labels.add(t)
                             work.append(t)
-                elif insn.operands and insn.operands[0].type == cx86.X86_OP_IMM:
-                    tgt = insn.operands[0].imm & 0xFFFFFFFF
-                    if tgt in insns and (tgt == entry or tgt not in func_entries):
+                elif binfo[1] >= 0:
+                    tgt = binfo[1]
+                    if has_insn(tgt) and (tgt == entry or tgt not in func_entries):
                         labels.add(tgt)
                         work.append(tgt)
                 break
-            elif m in JCC_PRED or m in ("jecxz", "loop", "loope", "loopne"):
-                tgt = insn.operands[0].imm & 0xFFFFFFFF
-                if tgt in insns and (tgt == entry or tgt not in func_entries):
+            elif binfo[0] == 2:
+                tgt = binfo[1]
+                if has_insn(tgt) and (tgt == entry or tgt not in func_entries):
                     labels.add(tgt)
                     work.append(tgt)
                 cur = nxt
-            elif m in ("ret", "retn", "retf", "int3", "ud2", "iretd", "hlt"):
-                break
             else:
-                cur = nxt
+                break
 
     return sorted(owned), labels
 
 
 class Lifter:
-    def __init__(self, disc: dict) -> None:
-        self.insns: Dict[int, capstone.CsInsn] = disc["insns"]
+    def __init__(
+        self,
+        disc: dict,
+        static_setjmp_va: int = 0x1009C0B4,
+        static_longjmp_va: int = 0x1009C0AD,
+        return_const_vas: Optional[Dict[int, int]] = None,
+    ) -> None:
+        self.static_setjmp_va = static_setjmp_va
+        self.static_longjmp_va = static_longjmp_va
+        self.return_const_vas: Dict[int, int] = return_const_vas or {}
+        self.tdata: bytes = disc["tdata"]
+        self.tdata_mv = memoryview(self.tdata)
+        self.insn_size: bytearray = disc["insn_size"]
+        self.branch_info: Dict[int, Tuple[int, int]] = disc["branch_info"]
         self.func_entries: Set[int] = disc["func_entries"]
         self.iat_map: Dict[int, Tuple[str, str, str]] = disc["iat_map"]
         self.jump_tables: Dict[int, Tuple[int, List[int], int]] = disc["jump_tables_by_jmp_va"]
         self.text_lo: int = disc["text_lo"]
         self.text_hi: int = disc["text_hi"]
+        self.md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+        self.md.detail = True
         self.unhandled: collections.Counter = collections.Counter()
         self.simd_emitted: collections.Counter = collections.Counter()
         self._fn_setjmp_count: int = 0
@@ -518,15 +625,12 @@ class Lifter:
         }
         self.setjmp_thunks: Set[int] = set()
         for fva in self.func_entries:
-            ins = self.insns.get(fva)
+            off = fva - self.text_lo
             if (
-                ins
-                and ins.mnemonic == "jmp"
-                and ins.operands
-                and ins.operands[0].type == cx86.X86_OP_MEM
-                and ins.operands[0].mem.base == 0
-                and ins.operands[0].mem.index == 0
-                and (ins.operands[0].mem.disp & 0xFFFFFFFF) in self.setjmp_iat_vas
+                off + 6 <= len(self.tdata)
+                and self.tdata[off] == 0xFF
+                and self.tdata[off + 1] == 0x25
+                and struct.unpack_from("<I", self.tdata, off + 2)[0] in self.setjmp_iat_vas
             ):
                 self.setjmp_thunks.add(fva)
 
@@ -664,7 +768,7 @@ class Lifter:
             return "/* nop */"
         if m in ("int3", "int1", "ud2", "hlt", "iretd"):
             return f'recomp_unimplemented(ctx, 0x{va:08x}u, "{m}"); return;'
-        if m in ("out", "in", "outsb", "outsw", "outsd", "insb", "insw", "insd", "cli", "sti", "retf", "lcall", "ljmp"):
+        if m in ("out", "in", "outsb", "outsw", "outsd", "insb", "insw", "insd", "cli", "sti", "retf", "lcall", "ljmp", "les", "lds", "into"):
             return f'recomp_unimplemented(ctx, 0x{va:08x}u, "privileged/far {m}"); return;'
         if m == "cpuid":
             return "recomp_cpuid(ctx);"
@@ -695,6 +799,15 @@ class Lifter:
             return "reg_set16(&ctx->edx, ((int16_t)reg_get16(ctx->eax) < 0) ? 0xFFFFu : 0u);"
         if m == "cdq":
             return "ctx->edx = ((int32_t)ctx->eax < 0) ? 0xFFFFFFFFu : 0u;"
+        if m == "aam":
+            imm = (ops[0].imm & 0xFF) if ops else 10
+            if imm == 0:
+                return f'recomp_unimplemented(ctx, 0x{va:08x}u, "aam div0"); return;'
+            return (
+                f"{{ uint8_t _al = reg_get8l(ctx->eax); "
+                f"reg_set8h(&ctx->eax, (uint8_t)(_al / {imm}u)); "
+                f"reg_set8l(&ctx->eax, alu_logic8(ctx, (uint8_t)(_al % {imm}u))); }}"
+            )
         if m == "bswap":
             return self.write_op(ops[0], f"__builtin_bswap32({self.read_op(ops[0], 4)})", 4)
 
@@ -798,6 +911,11 @@ class Lifter:
                 return f"push16(ctx, {self.read_op(ops[0], 2)});"
             return f"push32(ctx, {self.read_op(ops[0], 4)});"
         if m == "pop":
+            if ops[0].type == cx86.X86_OP_REG and ops[0].reg in (
+                cx86.X86_REG_CS, cx86.X86_REG_DS, cx86.X86_REG_ES,
+                cx86.X86_REG_SS, cx86.X86_REG_FS, cx86.X86_REG_GS,
+            ):
+                return "(void)pop32(ctx);"
             if ops[0].size == 2:
                 return self.write_op(ops[0], "pop16(ctx)", 2)
             return self.write_op(ops[0], "pop32(ctx)", 4)
@@ -815,6 +933,12 @@ class Lifter:
             )
         if m == "leave":
             return "ctx->esp = ctx->ebp; ctx->ebp = pop32(ctx);"
+        if m == "enter":
+            frame_sz = ops[0].imm & 0xFFFF
+            nest = ops[1].imm & 0x1F
+            if nest == 0:
+                return f"push32(ctx, ctx->ebp); ctx->ebp = ctx->esp; ctx->esp -= 0x{frame_sz:x}u;"
+            return f'recomp_unimplemented(ctx, 0x{va:08x}u, "enter nested"); return;'
         if m == "pushfd":
             return "push32(ctx, ctx->eflags);"
         if m == "popfd":
@@ -950,11 +1074,11 @@ class Lifter:
             op0 = ops[0]
             if op0.type == cx86.X86_OP_IMM:
                 tgt = op0.imm & 0xFFFFFFFF
-                if tgt == 0x1009C0B4:  # PFLib's statically linked MSVC _setjmp3
+                if tgt == self.static_setjmp_va:  # Statically linked MSVC _setjmp3
                     slot = self._guest_jumps
                     self._guest_jumps += 1
                     return (
-                        f"push32(ctx, 0x{nxt:08x}u); sub_1009c0b4(ctx); "
+                        f"push32(ctx, 0x{nxt:08x}u); sub_{tgt:06x}(ctx); "
                         f"guest_save_jump(ctx, &sites[{slot}], ctx->edx, 0x{nxt:08x}u); "
                         f"if (setjmp(sites[{slot}].host) != 0) {{ /* guest CRT restored ctx */ }}"
                     )
@@ -989,7 +1113,7 @@ class Lifter:
             return f"{{ uint32_t _t = {self.read_op(op0, 4)}; push32(ctx, 0x{nxt:08x}u); recomp_dispatch(ctx, _t); }}"
 
         if m == "jmp":
-            if va == 0x1009C0AD:  # Final transfer from PFLib longjmp
+            if va == self.static_longjmp_va:  # Final transfer from statically linked longjmp
                 return "guest_resume_jump(ctx, ctx->edx, mem_rd32(ctx->mem, ctx->edx + 20)); return;"
             op0 = ops[0]
             if op0.type == cx86.X86_OP_IMM:
@@ -1015,7 +1139,7 @@ class Lifter:
                 return f"switch (ctx->{idx_reg}) {{ {cases_str} default: recomp_dispatch(ctx, mem_rd32(ctx->mem, {ea})); return; }}"
             return f"recomp_dispatch(ctx, {self.read_op(op0, 4)}); return;"
 
-        if m in ("ret", "retn"):
+        if m in ("ret", "retn", "repz ret"):
             if ops:
                 imm = ops[0].imm & 0xFFFF
                 return f"(void)pop32(ctx); ctx->esp += {imm}u; return;"
@@ -1276,8 +1400,25 @@ class Lifter:
         return f'recomp_unimplemented(ctx, 0x{va:08x}u, "UNHANDLED {m} {insn.op_str}");'
 
     def lift_function(self, entry: int) -> Tuple[str, int]:
+        if entry in self.return_const_vas:
+            val = self.return_const_vas[entry]
+            return (
+                f"void sub_{entry:06x}(CpuContext* ctx) {{\n"
+                f"    ctx->eax = 0x{val & 0xFFFFFFFF:08x}u;\n"
+                f"    (void)pop32(ctx);\n"
+                f"    return;\n"
+                f"}}",
+                1,
+            )
         vas, labels = collect_function_blocks(
-            entry, self.insns, self.func_entries, self.jump_tables, self.iat_map
+            entry,
+            self.text_lo,
+            self.text_hi,
+            self.insn_size,
+            self.branch_info,
+            self.func_entries,
+            self.jump_tables,
+            self.iat_map,
         )
         owned_set = set(vas)
         self._fn_setjmp_count = 0
@@ -1288,8 +1429,19 @@ class Lifter:
             labels.add(entry)
             body_lines.append(f"    goto L_{entry:06x};")
 
+        # Ensure every fallthrough goto target inside owned_set has a label emitted
         for idx, va in enumerate(vas):
-            insn = self.insns[va]
+            binfo = self.branch_info.get(va)
+            if binfo is None or binfo[0] == 2:
+                nxt = va + self.insn_size[va - self.text_lo]
+                next_emitted = vas[idx + 1] if (idx + 1 < len(vas)) else None
+                if next_emitted != nxt and nxt in owned_set:
+                    labels.add(nxt)
+
+        for idx, va in enumerate(vas):
+            roff = va - self.text_lo
+            sz = self.insn_size[roff]
+            insn = next(self.md.disasm(self.tdata_mv[roff : roff + sz], va, count=1))
             if va in labels:
                 body_lines.append(f"L_{va:06x}:")
             try:
@@ -1300,7 +1452,7 @@ class Lifter:
             body_lines.append(f"    {stmt} /* 0x{va:06x}: {insn.mnemonic} {insn.op_str} */")
 
             m = insn.mnemonic
-            if m not in ("ret", "retn", "retf", "jmp", "int3", "ud2", "iretd", "hlt"):
+            if m not in ("ret", "retn", "retf", "repz ret", "jmp", "int3", "ud2", "iretd", "hlt"):
                 nxt = va + insn.size
                 next_emitted = vas[idx + 1] if (idx + 1 < len(vas)) else None
                 if next_emitted != nxt:
@@ -1331,12 +1483,28 @@ class Lifter:
         return "\n".join(lines), len(vas)
 
 
-def lift_module(pe, module, out_dir, seeds, slots, num_tus, prefix="dd2"):
+def lift_module(
+    pe,
+    module,
+    out_dir,
+    seeds,
+    slots,
+    num_tus,
+    prefix="dd2",
+    static_setjmp_va=0x1009C0B4,
+    static_longjmp_va=0x1009C0AD,
+    return_const_vas=None,
+):
     disc = discover_image(pe, seeds)
     missing = (seeds | {disc["oep"]}) - disc["func_entries"]
     if missing:
         raise ValueError(f"Missing {module} entry points: {sorted(missing)}")
-    lifter = Lifter(disc)
+    lifter = Lifter(
+        disc,
+        static_setjmp_va=static_setjmp_va,
+        static_longjmp_va=static_longjmp_va,
+        return_const_vas=return_const_vas,
+    )
     image = bytearray(pe.get_memory_mapped_image())
     image.extend(bytes(pe.OPTIONAL_HEADER.SizeOfImage - len(image)))
     base = pe.OPTIONAL_HEADER.ImageBase
@@ -1417,24 +1585,56 @@ def lift_module(pe, module, out_dir, seeds, slots, num_tus, prefix="dd2"):
         with open(os.path.join(out_dir, f"recomp_{tu_idx:02d}.c"), "w", encoding="utf-8") as f:
             f.write("\n".join(tu_lines))
 
-    # Emit recomp_dispatch.c
-    disp_lines = [
-        '#include "recomp_decls.h"',
-        '#include "recomp_imports.h"',
-        "",
-        f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
-        "    switch (va) {",
-    ]
-    for va in sorted_entries:
-        disp_lines.append(f"        case 0x{va:08x}u: sub_{va:06x}(ctx); return;")
+    # Emit recomp_dispatch.c (binary-search table for large binaries so Clang compiles in <1s)
+    all_entries = [(va, f"sub_{va:06x}") for va in sorted_entries]
     for iat_va in sorted(disc["iat_map"]):
         _, _, cname = disc["iat_map"][iat_va]
-        disp_lines.append(f"        case 0x{iat_va:08x}u: {cname}(ctx); return;")
-    disp_lines += [
-        "        default: recomp_dispatch_external(ctx, va); return;",
-        "    }",
-        "}",
-    ]
+        all_entries.append((iat_va, cname))
+    all_entries.sort(key=lambda item: item[0])
+
+    if len(all_entries) > 8192:
+        disp_lines = [
+            '#include "recomp_decls.h"',
+            '#include "recomp_imports.h"',
+            "",
+            "typedef struct { uint32_t va; void (*fn)(CpuContext*); } DispatchEntry;",
+            "static const DispatchEntry k_dispatch[] = {",
+        ]
+        for va, fn in all_entries:
+            disp_lines.append(f"    {{ 0x{va:08x}u, {fn} }},")
+        disp_lines += [
+            "};",
+            "",
+            f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
+            f"    uint32_t lo = 0, hi = {len(all_entries)}u;",
+            "    while (lo < hi) {",
+            "        uint32_t mid = lo + ((hi - lo) >> 1);",
+            "        uint32_t mva = k_dispatch[mid].va;",
+            "        if (mva == va) { k_dispatch[mid].fn(ctx); return; }",
+            "        if (mva < va) lo = mid + 1u;",
+            "        else hi = mid;",
+            "    }",
+            "    recomp_dispatch_external(ctx, va);",
+            "}",
+        ]
+    else:
+        disp_lines = [
+            '#include "recomp_decls.h"',
+            '#include "recomp_imports.h"',
+            "",
+            f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
+            "    switch (va) {",
+        ]
+        for va in sorted_entries:
+            disp_lines.append(f"        case 0x{va:08x}u: sub_{va:06x}(ctx); return;")
+        for iat_va in sorted(disc["iat_map"]):
+            _, _, cname = disc["iat_map"][iat_va]
+            disp_lines.append(f"        case 0x{iat_va:08x}u: {cname}(ctx); return;")
+        disp_lines += [
+            "        default: recomp_dispatch_external(ctx, va); return;",
+            "    }",
+            "}",
+        ]
     with open(os.path.join(out_dir, "recomp_dispatch.c"), "w", encoding="utf-8") as f:
         f.write("\n".join(disp_lines) + "\n")
 

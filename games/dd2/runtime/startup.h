@@ -59,6 +59,8 @@ typedef enum {
     DD2_FILE_LOG,
 } DD2FileKind;
 
+struct DD2Process;
+
 // Per-game PlayFirst Playground configuration. When custom_cfg is false,
 // the shared runtime uses Diner Dash 2's defaults for backward compatibility.
 typedef struct PFGameConfig {
@@ -76,6 +78,7 @@ typedef struct PFGameConfig {
     uint32_t audio_get_app_va;
     uint32_t audio_get_snd_va;
     uint32_t audio_update_va;
+    bool (*custom_import_call)(struct DD2Process* process, uint32_t slot, const char* dll, const char* name);
 } PFGameConfig;
 
 // One process and its main thread.
@@ -130,6 +133,7 @@ typedef struct DD2Process {
     bool quit_posted;
     bool hide_cursor;
     bool last_asset_is_cursor;
+    bool last_asset_is_grab_cursor;
     bool last_asset_is_textfield;
     // Per-frame UI state tracking (recorded in display.c, latched on Flip)
     bool frame_saw_textfield;
@@ -147,6 +151,7 @@ typedef struct DD2Process {
     uint64_t time_offset_ms;
     jmp_buf* exit_jump;
     void* host_userdata;
+    void* pg50_state;
 } DD2Process;
 
 static inline uint32_t arg(CpuContext* cpu, unsigned index) {
@@ -160,6 +165,16 @@ static inline void finish(CpuContext* cpu, unsigned count, uint32_t value) {
 
 bool dd2_file_call(DD2Process* process, const char* name);
 void dd2_files_close_all(DD2Process* process);
+uint32_t dd2_open_file_path(DD2Process* process, const char* name, uint32_t access, uint32_t mode);
+uint32_t dd2_get_file_attrs_path(DD2Process* process, const char* requested);
+bool dd2_create_dir_path(DD2Process* process, const char* requested);
+bool dd2_delete_file_path(DD2Process* process, const char* requested);
+uint32_t dd2_find_first_path(DD2Process* process, const char* req, char* out_name, size_t out_cap,
+                             bool* out_is_dir, uint64_t* out_size);
+bool dd2_find_next_path(DD2Process* process, uint32_t handle, char* out_name, size_t out_cap,
+                        bool* out_is_dir, uint64_t* out_size);
+uint32_t dd2_heap_alloc(DD2Process* process, uint32_t owner, uint32_t bytes);
+bool dd2_heap_free(DD2Process* process, uint32_t owner, uint32_t ptr);
 void dd2_user32(DD2Process* process, uint32_t slot, const char* name);
 void dd2_create_display(DD2Process* process);
 void dd2_display_init(DD2Process* process);

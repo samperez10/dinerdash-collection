@@ -4,8 +4,9 @@ cd "$(dirname "$0")"
 dd1_game=${1:-../dinerdash-recomp/game}
 dd2_game=${2:-games/dd2/build/gamefiles}
 dd3_game=${3:-games/dd3/build/gamefiles}
+dd4_game=${4:-games/dd4/build/gamefiles}
 
-mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll inputs/assets/dd3/exe
+mkdir -p inputs/assets/game inputs/assets/dd2/exe inputs/assets/dd2/dll inputs/assets/dd3/exe inputs/assets/dd4/exe
 
 # --- Diner Dash 1 ---
 python3 games/dd1/tools/lingo_lift.py "$dd1_game" -o games/dd1/generated --tus 16
@@ -25,11 +26,17 @@ cp games/dd3/generated/exe/image.bin inputs/assets/dd3/exe/image.bin
 rm -rf inputs/assets/dd3/assets
 cp -r "$dd3_game/assets" inputs/assets/dd3/assets
 
-# --- Asset directory indexes for Android AAssetManager FindFirstFileA ---
+# --- Diner Dash 4: Hometown Hero (Gourmet Edition) ---
+python3 games/dd4/tools/lift.py "$dd4_game" -o games/dd4/generated
+cp games/dd4/generated/exe/image.bin inputs/assets/dd4/exe/image.bin
+rm -rf inputs/assets/dd4/assets
+cp -r "$dd4_game/assets" inputs/assets/dd4/assets
+
+# --- Asset directory & case-insensitive indexes for Android AAssetManager ---
 python3 - <<'PY'
 import os
 from pathlib import Path
-for tag in ("dd2", "dd3"):
+for tag in ("dd2", "dd3", "dd4"):
     root = Path("inputs/assets") / tag / "assets"
     lines = []
     for cur, dirs, files in os.walk(root):
@@ -46,4 +53,4 @@ for tag in ("dd2", "dd3"):
 PY
 
 # --- Authentic per-game launcher icons (built into ignored inputs/res) ---
-python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" inputs/res
+python3 tools/build_game_icons.py "$dd1_game" "$dd2_game/assets" "$dd3_game/assets" "$dd4_game/assets" inputs/res

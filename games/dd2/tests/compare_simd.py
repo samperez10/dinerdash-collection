@@ -16,7 +16,7 @@ SCRATCH = 0x20000
 GPRS = [x86.UC_X86_REG_EAX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX,
         x86.UC_X86_REG_EBX, x86.UC_X86_REG_ESP, x86.UC_X86_REG_EBP,
         x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI]
-STATE = struct.Struct("<9I128s64s")
+STATE = struct.Struct("<9I128s256s")
 DRIVER = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,15 +34,16 @@ int main(void) {
     fclose(image);
     uint32_t address;
     while (fread(&address, 4, 1, stdin)) {
+        cpu.mxcsr = 0x1f80;
         if (!fread(&cpu.eax, 36, 1, stdin) || !fread(cpu.xmm, 128, 1, stdin)
-                || !fread(cpu.mem + 0x20000, 64, 1, stdin)) return 4;
+                || !fread(cpu.mem + 0x20000, 256, 1, stdin)) return 4;
         switch (address) {
             /* CASES */
             default: return 5;
         }
         fwrite(&cpu.eax, 36, 1, stdout);
         fwrite(cpu.xmm, 128, 1, stdout);
-        fwrite(cpu.mem + 0x20000, 64, 1, stdout);
+        fwrite(cpu.mem + 0x20000, 256, 1, stdout);
     }
     free(cpu.mem);
     return 0;
@@ -80,7 +81,7 @@ def run_reference(vm, address, state, end_va):
     vm.emu_start(address, end_va, count=1)
     regs = [vm.reg_read(reg) for reg in GPRS]
     vector = b"".join(vm.reg_read(x86.UC_X86_REG_XMM0 + i).to_bytes(16, "little") for i in range(8))
-    return STATE.pack(*regs, vm.reg_read(x86.UC_X86_REG_EFLAGS), vector, bytes(vm.mem_read(SCRATCH, 64)))
+    return STATE.pack(*regs, vm.reg_read(x86.UC_X86_REG_EFLAGS), vector, bytes(vm.mem_read(SCRATCH, 256)))
 
 
 def main():
@@ -99,16 +100,21 @@ def main():
     vm.reg_write(x86.UC_X86_REG_CR4, 0x600)
     vm.mem_map(image_base, map_size)
     vm.mem_write(image_base, (directory / "image.bin").read_bytes())
-    vm.mem_map(SCRATCH, 0x1000)
+    vm.mem_map(0x10000, 0x30000)
     inputs = bytearray()
     expected = []
-    for address in cases:
+    reg_names = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi")
+    scratch_init = struct.pack("<32d", *(float(i + 1) for i in range(32)))
+    for address, (_, asm) in cases.items():
+        base_regs = [0, 45, 127, 8, SCRATCH, 4, 0, SCRATCH + 32]
+        for idx, rname in enumerate(reg_names):
+            if f"[{rname}" in asm and f"{rname}*" not in asm:
+                base_regs[idx] = SCRATCH + 64 if rname == "ebp" else SCRATCH
         for seed in (0, 1, 64):
             vectors = b"".join(struct.pack("<dd", (i + 1.5) * (-1)**i, i + 2.25) for i in range(8))
             if seed:
                 vectors = b"".join(struct.pack("<QQ", seed + i, 0x8000000000000010 + i) for i in range(8))
-            state = STATE.pack(0, 45, 127, 8, SCRATCH, 4, 0, SCRATCH + 32, 0x8d7,
-                               vectors, struct.pack("<8d", *range(1, 9)))
+            state = STATE.pack(*base_regs, 0x8d7, vectors, scratch_init)
             inputs.extend(struct.pack("<I", address) + state)
             expected.append((address, seed, run_reference(vm, address, state, image_base + map_size)))
     with tempfile.TemporaryDirectory() as tmp:

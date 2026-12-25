@@ -87,6 +87,14 @@ static bool release_block(DD2Process* p, uint32_t owner, uint32_t ptr) {
     return true;
 }
 
+uint32_t dd2_heap_alloc(DD2Process* p, uint32_t owner, uint32_t bytes) {
+    return allocate(p, owner, bytes);
+}
+
+bool dd2_heap_free(DD2Process* p, uint32_t owner, uint32_t ptr) {
+    return release_block(p, owner, ptr);
+}
+
 static uint32_t resize_block(DD2Process* p, uint32_t owner, uint32_t flags, uint32_t src, uint32_t bytes) {
     uint8_t* mem = p->cpu.mem;
     if (!heap_valid(p, owner, src))
@@ -554,6 +562,10 @@ void recomp_import_call(CpuContext* cpu, uint32_t slot, const char* dll, const c
     DD2Process* process = (DD2Process*)cpu;
     if (getenv("DD2_TRACE_IMPORTS"))
         fprintf(stderr, "%08x %s!%s\n", mem_rd32(cpu->mem, cpu->esp), dll, name);
+    if (process->cfg.custom_cfg && process->cfg.custom_import_call &&
+        process->cfg.custom_import_call(process, slot, dll, name)) {
+        return;
+    }
     if (!strcasecmp(dll, "ddraw.dll") && !strcmp(name, "DirectDrawCreateEx")) {
         dd2_create_display(process);
     } else if (!strcasecmp(dll, "dsound.dll") && !strcmp(name, "ord_1")) {
