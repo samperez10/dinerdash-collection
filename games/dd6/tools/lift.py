@@ -37,6 +37,15 @@ def main() -> None:
 
     exe = pefile.PE(str(exe_path))
     args.out.mkdir(parents=True, exist_ok=True)
+    dd6_exe_hooks = {
+        0x004A4560,  # TParty::LoseHeart (Freeze Patience)
+        0x004AA1A0,  # TPath::Advance (Turbo Flo)
+        0x00449C00,  # TOven::Update (Instant Cook)
+        0x00428860,  # TDrinkStation::Update (Instant Refills)
+        0x004C3410,  # TScoreManager::AddActionScore (2x Score & Tips)
+        0x004C37B0,  # TScoreManager::AddTipScore (2x Score & Tips)
+        0x004C8EC0,  # IsCheatModeEnabled (Built-in PlayFirst Cheats)
+    }
     result = lift_module(
         exe,
         "exe",
@@ -47,6 +56,7 @@ def main() -> None:
         prefix="dd6",
         static_setjmp_va=0x005AEEDC,
         static_longjmp_va=0x005AEE28,
+        hook_vas=dd6_exe_hooks,
     )
 
     header = [

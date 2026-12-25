@@ -52,4 +52,7 @@ if(DD5_ASSETS)
     add_test(NAME dd5_audio
         COMMAND dd5_host --audio "${DD5_ASSETS}"
         WORKING_DIRECTORY "${DD5_GENERATED}")
+    add_test(NAME dd5_cheats
+        COMMAND sh -c "rm -rf '${DD5_TEST_SAVES}_cheats' && mkdir -p '${DD5_TEST_SAVES}_cheats' && '$<TARGET_FILE:dd5_host>' --cheats '${DD5_ASSETS}' '${DD5_TEST_SAVES}_cheats'"
+        WORKING_DIRECTORY "${DD5_GENERATED}")
 endif()

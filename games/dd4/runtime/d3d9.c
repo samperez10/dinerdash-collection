@@ -329,13 +329,18 @@ static inline uint32_t sample_texel(const uint8_t* mem, const D3D9Tex* tex, int 
     }
 }
 
+static inline uint32_t d3d9_div255(uint32_t x) {
+    uint32_t t = x + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 static inline uint32_t mul_argb(uint32_t a, uint32_t b) {
     if (b == 0xffffffffu) return a;
     if (a == 0xffffffffu) return b;
-    uint32_t ca = (((a >> 24) & 255u) * ((b >> 24) & 255u) + 127u) / 255u;
-    uint32_t cr = (((a >> 16) & 255u) * ((b >> 16) & 255u) + 127u) / 255u;
-    uint32_t cg = (((a >> 8) & 255u) * ((b >> 8) & 255u) + 127u) / 255u;
-    uint32_t cb = ((a & 255u) * (b & 255u) + 127u) / 255u;
+    uint32_t ca = d3d9_div255(((a >> 24) & 255u) * ((b >> 24) & 255u));
+    uint32_t cr = d3d9_div255(((a >> 16) & 255u) * ((b >> 16) & 255u));
+    uint32_t cg = d3d9_div255(((a >> 8) & 255u) * ((b >> 8) & 255u));
+    uint32_t cb = d3d9_div255((a & 255u) * (b & 255u));
     return (ca << 24) | (cr << 16) | (cg << 8) | cb;
 }
 
@@ -346,18 +351,20 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t sb, uint
         if (sa == 0) return dst;
         if (sa == 255) return src;
         uint32_t inv = 255u - sa;
-        uint32_t rb = (((src & 0x00ff00ffu) * sa + (dst & 0x00ff00ffu) * inv + 0x00800080u) >> 8) & 0x00ff00ffu;
-        uint32_t g  = (((src & 0x0000ff00u) * sa + (dst & 0x0000ff00u) * inv + 0x00008000u) >> 8) & 0x0000ff00u;
-        uint32_t da = (sa + (((dst >> 24) * inv + 127u) / 255u));
+        uint32_t rb = (src & 0x00ff00ffu) * sa + (dst & 0x00ff00ffu) * inv + 0x00800080u;
+        rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
+        uint32_t g  = (src & 0x0000ff00u) * sa + (dst & 0x0000ff00u) * inv + 0x00008000u;
+        g = ((g + (g >> 8)) >> 8) & 0x0000ff00u;
+        uint32_t da = sa + d3d9_div255((dst >> 24) * inv);
         if (da > 255u) da = 255u;
         return (da << 24) | rb | g;
     }
     // Additive: SRCALPHA / ONE (5 / 2)
     if (sb == 5 && db == 2) {
         if (sa == 0) return dst;
-        uint32_t r = ((dst >> 16) & 255u) + (((src >> 16) & 255u) * sa + 127u) / 255u;
-        uint32_t g = ((dst >> 8) & 255u) + (((src >> 8) & 255u) * sa + 127u) / 255u;
-        uint32_t b = (dst & 255u) + ((src & 255u) * sa + 127u) / 255u;
+        uint32_t r = ((dst >> 16) & 255u) + d3d9_div255(((src >> 16) & 255u) * sa);
+        uint32_t g = ((dst >> 8) & 255u) + d3d9_div255(((src >> 8) & 255u) * sa);
+        uint32_t b = (dst & 255u) + d3d9_div255((src & 255u) * sa);
         if (r > 255u) r = 255u;
         if (g > 255u) g = 255u;
         if (b > 255u) b = 255u;
@@ -365,10 +372,12 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t sb, uint
     }
     // ONE / INVSRCALPHA (2 / 6 — premultiplied alpha)
     if (sb == 2 && db == 6) {
+        if (sa == 0) return src;
+        if (sa == 255) return 0xff000000u | (src & 0x00ffffffu);
         uint32_t inv = 255u - sa;
-        uint32_t r = ((src >> 16) & 255u) + (((dst >> 16) & 255u) * inv + 127u) / 255u;
-        uint32_t g = ((src >> 8) & 255u) + (((dst >> 8) & 255u) * inv + 127u) / 255u;
-        uint32_t b = (src & 255u) + ((dst & 255u) * inv + 127u) / 255u;
+        uint32_t r = ((src >> 16) & 255u) + d3d9_div255(((dst >> 16) & 255u) * inv);
+        uint32_t g = ((src >> 8) & 255u) + d3d9_div255(((dst >> 8) & 255u) * inv);
+        uint32_t b = (src & 255u) + d3d9_div255((dst & 255u) * inv);
         if (r > 255u) r = 255u;
         if (g > 255u) g = 255u;
         if (b > 255u) b = 255u;
@@ -415,9 +424,9 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t sb, uint
     case 10: br = 255 - dr; bg = 255 - dg; bb = 255 - dbl; break;
     default: br = bg = bb = 255 - sa; break;
     }
-    uint32_t or_ = (sr * fr + dr * br + 127u) / 255u;
-    uint32_t og_ = (sg * fg + dg * bg + 127u) / 255u;
-    uint32_t ob_ = (sbl * fb + dbl * bb + 127u) / 255u;
+    uint32_t or_ = d3d9_div255(sr * fr + dr * br);
+    uint32_t og_ = d3d9_div255(sg * fg + dg * bg);
+    uint32_t ob_ = d3d9_div255(sbl * fb + dbl * bb);
     if (or_ > 255u) or_ = 255u;
     if (og_ > 255u) og_ = 255u;
     if (ob_ > 255u) ob_ = 255u;

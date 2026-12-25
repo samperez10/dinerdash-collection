@@ -59,10 +59,26 @@ constexpr int kUiDraggingParty = 1 << 3;
 constexpr int kUiQuitRequested = 1 << 5;
 
 struct InputEv {
-    enum class Kind { MouseMove, MouseBtn, Key, SetHideCursor } kind;
+    enum class Kind { MouseMove, MouseBtn, Key, SetHideCursor, SetMuted, SetCheatFlags, TriggerCheatAction } kind;
     int a = 0, b = 0, c = 0;
     bool down = false;
 };
+
+static inline void applyCheatFlags(DD2Process* proc, int mask) {
+    if (!proc) return;
+    proc->cheats.freeze_patience = (mask & (1 << 0)) != 0;
+    proc->cheats.turbo_flo = (mask & (1 << 1)) != 0;
+    proc->cheats.instant_cook = (mask & (1 << 2)) != 0;
+    proc->cheats.instant_refills = (mask & (1 << 3)) != 0;
+    proc->cheats.double_score = (mask & (1 << 4)) != 0;
+    proc->cheats.unlock_all = (mask & (1 << 5)) != 0;
+    proc->cheats.cheat_mode = (mask & (1 << 6)) != 0;
+}
+
+static inline int64_t steadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 struct GlesPresenter {
     EGLDisplay display = EGL_NO_DISPLAY;
@@ -293,9 +309,12 @@ struct DD4Bridge {
     int cachedVpX = 0, cachedVpY = 0, cachedVpW = 1, cachedVpH = 1;
     bool aspectFill = true;
     std::vector<uint8_t> stagingFrame;
+    bool hasStagingFrame = false;
     uint64_t frameSeq = 0;
 
     bool hideCursor = true;
+    bool muted = false;
+    int cheatFlags = 0;
 
     std::atomic<uint64_t> activeSessionId{0};
     std::atomic<bool> running{false};
@@ -304,6 +323,7 @@ struct DD4Bridge {
     std::atomic<bool> quitRequested{false};
     std::atomic<int> uiStateMask{0};
     std::atomic<uint64_t> frames{0};
+    std::atomic<int64_t> lastPresentMs{0};
     pthread_t gamePthread{};
     bool gameThreadStarted = false;
     std::thread presenterThread;
@@ -343,8 +363,8 @@ void presenterThreadMain() {
             std::unique_lock<std::mutex> lk(b.presentMu);
             b.presentCv.wait(lk, [&]() {
                 return b.presenterStop || b.surfaceDestroyed || b.surfaceDirty ||
-                       (b.frameSeq != lastPresentedSeq && !b.stagingFrame.empty()) ||
-                       (b.redrawNeeded && !b.stagingFrame.empty());
+                       (b.frameSeq != lastPresentedSeq && b.hasStagingFrame) ||
+                       (b.redrawNeeded && (!localFrame.empty() || b.hasStagingFrame));
             });
             if (b.presenterStop)
                 break;
@@ -363,9 +383,13 @@ void presenterThreadMain() {
                 ANativeWindow_acquire(nextWin);
                 b.surfaceDirty = false;
             }
-            if ((b.frameSeq != lastPresentedSeq || b.redrawNeeded) && !b.stagingFrame.empty()) {
-                localFrame = b.stagingFrame;
+            if (b.frameSeq != lastPresentedSeq && b.hasStagingFrame) {
+                std::swap(localFrame, b.stagingFrame);
+                b.hasStagingFrame = false;
                 lastPresentedSeq = b.frameSeq;
+                b.redrawNeeded = false;
+                doPresent = !localFrame.empty();
+            } else if (b.redrawNeeded && !localFrame.empty()) {
                 b.redrawNeeded = false;
                 doPresent = true;
             }
@@ -788,6 +812,23 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
             case InputEv::Kind::SetHideCursor:
                 process->hide_cursor = ev.down;
                 break;
+            case InputEv::Kind::SetMuted:
+                dd2_audio_set_muted(process, ev.down);
+                break;
+            case InputEv::Kind::SetCheatFlags:
+                applyCheatFlags(process, ev.a);
+                break;
+            case InputEv::Kind::TriggerCheatAction:
+                if (ev.a == 1) {
+                    process->cheats.cheat_mode = true;
+                    dd2_post_key(process, 0x21u, true);
+                    dd2_post_key(process, 0x21u, false);
+                } else if (ev.a == 2) {
+                    process->cheats.cheat_mode = true;
+                    dd2_post_key(process, 0x22u, true);
+                    dd2_post_key(process, 0x22u, false);
+                }
+                break;
         }
     }
     if (!deferred.empty()) {
@@ -798,7 +839,8 @@ void pumpInputAndSurface(DD2Process* process, bool allowSleep) {
     }
 
     if (allowSleep && process->msg_count == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        const int64_t sincePresent = steadyNowMs() - b.lastPresentMs.load(std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(sincePresent <= 120 ? 2 : 8));
     }
 }
 
@@ -861,6 +903,7 @@ void gameThreadMain(uint64_t mySessionId) {
     proc->test_graphics = true;
     proc->audio_enabled = true;
     proc->hide_cursor = b.hideCursor;
+    applyCheatFlags(proc, b.cheatFlags);
     proc->save_dir = b.saveDir.c_str();
     proc->asset_ops = &ops;
     proc->exit_jump = &b.exitJump;
@@ -973,6 +1016,7 @@ void dd2_present(DD2Process* process, const Surface* surface) {
 
     const size_t bytes = static_cast<size_t>(kGameW) * static_cast<size_t>(kGameH) * 4u;
     const uint8_t* src = process->cpu.mem + surface->pixels;
+    dd2_audio_set_muted(process, b.muted);
     const int mask =
         (process->text_input_active ? kUiTextInput : 0) |
         (process->dragging_party ? kUiDraggingParty : 0);
@@ -987,15 +1031,23 @@ void dd2_present(DD2Process* process, const Surface* surface) {
     }
     {
         std::lock_guard<std::mutex> lk(b.presentMu);
-        b.stagingFrame.assign(src, src + bytes);
+        if (b.stagingFrame.size() != bytes) b.stagingFrame.resize(bytes);
+        std::memcpy(b.stagingFrame.data(), src, bytes);
+        b.hasStagingFrame = true;
         b.frameSeq++;
     }
+    b.lastPresentMs.store(steadyNowMs(), std::memory_order_relaxed);
     b.presentCv.notify_one();
     b.frames.fetch_add(1, std::memory_order_relaxed);
     pumpInputAndSurface(process, false);
 }
 
 void dd2_idle(DD2Process* process) {
+    auto& b = bridge();
+    const int mask =
+        (process->text_input_active ? kUiTextInput : 0) |
+        (process->dragging_party ? kUiDraggingParty : 0);
+    b.uiStateMask.store(mask, std::memory_order_release);
     pumpInputAndSurface(process, true);
 }
 
@@ -1044,6 +1096,7 @@ JNIEXPORT jlong JNICALL Java_com_dinerdash_collection_DD4Activity_nativeStartGam
         b.redrawNeeded = false;
         b.presenterStop = false;
         b.stagingFrame.clear();
+        b.hasStagingFrame = false;
         b.frameSeq = 0;
         b.cachedVpX = 0;
         b.cachedVpY = 0;
@@ -1158,6 +1211,36 @@ JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetHideCu
     std::lock_guard<std::mutex> lk(b.mu);
     b.hideCursor = (hide == JNI_TRUE);
     b.events.push_back(InputEv{InputEv::Kind::SetHideCursor, 0, 0, 0, b.hideCursor});
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetMuted(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jboolean muted) {
+    auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
+    bool m = (muted == JNI_TRUE);
+    {
+        std::lock_guard<std::mutex> lk(b.mu);
+        b.muted = m;
+        b.events.push_back(InputEv{InputEv::Kind::SetMuted, 0, 0, 0, m});
+    }
+    if (b.activeProcess) dd2_audio_set_muted(b.activeProcess, m);
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeSetCheatFlags(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint flags) {
+    auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.cheatFlags = static_cast<int>(flags);
+    b.events.push_back(InputEv{InputEv::Kind::SetCheatFlags, b.cheatFlags, 0, 0, false});
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_collection_DD4Activity_nativeTriggerCheatAction(
+    JNIEnv* /*env*/, jobject /*thiz*/, jlong sessionId, jint action) {
+    auto& b = bridge();
+    if (static_cast<uint64_t>(sessionId) != b.activeSessionId.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.events.push_back(InputEv{InputEv::Kind::TriggerCheatAction, static_cast<int>(action), 0, 0, false});
 }
 
 JNIEXPORT jint JNICALL Java_com_dinerdash_collection_DD4Activity_nativeMapTouch(

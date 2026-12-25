@@ -112,6 +112,7 @@ void recomp_dispatch_external(CpuContext* ctx, uint32_t va);
 void recomp_import_call(CpuContext* ctx, uint32_t iat_va, const char* dll, const char* sym);
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* msg);
 void recomp_cpuid(CpuContext* ctx);
+bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*));
 
 static inline void guest_save_jump(CpuContext* ctx, GuestJump* site, uint32_t env, uint32_t resume) {
     GuestJump** link = &ctx->jumps;

@@ -496,8 +496,33 @@ int main(int argc, char** argv) {
             if (fullCnt != 0) return fail("kitchen.fullSpots retained stale entry after food pickup (PropList::deleteOne bug)");
         }
 
-        // 9. Verify runtime controls (cancelFloQueue, turboFlo, freezePatience, cheatMode, cheatWinLevel)
+        // 9. Verify runtime controls (instantCook, doubleScore, mute, cancelFloQueue, turboFlo, freezePatience, cheatMode, cheatWinLevel)
         // and confirm the end-of-level "Thank You" receipt completes its full tally & shows Continue/NEXT!
+        {
+            LVal g = eng.vm().getGlobal(eng.vm().internSymbol("glob"));
+            LVal mgrs = eng.vm().getObjProp(g, eng.vm().internSymbol("managers"));
+            LVal gm = eng.vm().getObjProp(mgrs, eng.vm().internSymbol("game"));
+            int scoreBefore = eng.vm().getObjProp(gm, eng.vm().internSymbol("levelScore")).toInt();
+            eng.setDoubleScore(true);
+            eng.setInstantCook(true);
+            stepN(2);
+            LVal pts = LVal::makeInt(100);
+            eng.vm().invokeInstanceHandler(gm.instPtr, eng.vm().internSymbol("addPoints"), &pts, 1);
+            stepN(2);
+            int scoreAfter = eng.vm().getObjProp(gm, eng.vm().internSymbol("levelScore")).toInt();
+            std::printf("DD1 2x Score check: %d + 100 -> %d (delta=%d)\n",
+                        scoreBefore, scoreAfter, scoreAfter - scoreBefore);
+            if (scoreAfter - scoreBefore != 200) {
+                return fail("DD1 2x Score & Tips cheat did not double points");
+            }
+            eng.audio().setMuted(true);
+            int16_t muteBuf[512] = {};
+            eng.audio().mixFrames(muteBuf, 256);
+            for (int i = 0; i < 512; ++i) {
+                if (muteBuf[i] != 0) return fail("DD1 AudioMixer::setMuted(true) did not silence output");
+            }
+            eng.audio().setMuted(false);
+        }
         eng.setTurboFlo(true);
         eng.setFreezePatience(true);
         eng.cancelFloQueue();

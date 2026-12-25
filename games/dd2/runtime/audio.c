@@ -48,6 +48,7 @@ typedef struct DD2AudioState {
     pthread_mutex_t lock;
     bool initialized;
     bool paused;
+    bool muted;
     uint32_t pcm_next;
     uint32_t buffer_count;
     AudioBuffer buffers[DD2_MAX_AUDIO_BUFFERS];
@@ -117,6 +118,15 @@ void dd2_audio_set_paused(DD2Process* process, bool paused) {
         return;
     pthread_mutex_lock(&st->lock);
     st->paused = paused;
+    pthread_mutex_unlock(&st->lock);
+}
+
+void dd2_audio_set_muted(DD2Process* process, bool muted) {
+    DD2AudioState* st = (DD2AudioState*)process->audio_state;
+    if (!st)
+        return;
+    pthread_mutex_lock(&st->lock);
+    st->muted = muted;
     pthread_mutex_unlock(&st->lock);
 }
 
@@ -587,7 +597,9 @@ void dd2_audio_mix(DD2Process* process, int16_t* out_stereo, uint32_t frame_coun
         return;
     memset(mix, 0, (size_t)frame_count * 2u * sizeof(float));
 
+    bool muted_now = false;
     pthread_mutex_lock(&st->lock);
+    muted_now = st->muted;
     if (!st->paused) {
         for (uint32_t bi = 0; bi < st->buffer_count; bi++) {
             AudioBuffer* b = &st->buffers[bi];
@@ -628,13 +640,17 @@ void dd2_audio_mix(DD2Process* process, int16_t* out_stereo, uint32_t frame_coun
     }
     pthread_mutex_unlock(&st->lock);
 
-    for (uint32_t i = 0; i < frame_count * 2u; i++) {
-        float v = mix[i];
-        if (v > 32767.0f)
-            v = 32767.0f;
-        else if (v < -32768.0f)
-            v = -32768.0f;
-        out_stereo[i] = (int16_t)v;
+    if (muted_now) {
+        memset(out_stereo, 0, (size_t)frame_count * 2u * sizeof(int16_t));
+    } else {
+        for (uint32_t i = 0; i < frame_count * 2u; i++) {
+            float v = mix[i];
+            if (v > 32767.0f)
+                v = 32767.0f;
+            else if (v < -32768.0f)
+                v = -32768.0f;
+            out_stereo[i] = (int16_t)v;
+        }
     }
     if (mix != stack_mix)
         free(mix);

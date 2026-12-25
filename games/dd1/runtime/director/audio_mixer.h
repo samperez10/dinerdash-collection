@@ -38,6 +38,8 @@ public:
     bool init(bool enableDevice);
     void shutdown();
     void setPaused(bool paused);
+    void setMuted(bool muted);
+    bool isMuted() const;
 
     void play(int ch1Based, const SoundQueueItem& item);
     void playQueued(int ch1Based);
@@ -79,6 +81,7 @@ private:
     mutable std::mutex deviceMu_;
     ChannelState ch_[kNumChannels];
     bool pausedAll_ = false;
+    bool muted_ = false;
     bool deviceEnabled_ = false;
     bool deviceStarted_ = false;
     void* maDevice_ = nullptr;

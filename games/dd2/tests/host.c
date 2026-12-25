@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #define CHECK(condition)                                                                                   \
     do {                                                                                                   \
@@ -465,15 +466,37 @@ void dd2_idle(DD2Process* process) {
             CHECK(gameplay_action_hash != gameplay_start_hash);
             save_audit_frame("13_gameplay_action", mem, surface);
         }
-        click_at(process, 715, 570, &menu_frames, 384); // Pause button
-        if (menu_frames == 400) {
-            CHECK(frame_hash(mem, surface) != gameplay_action_hash);
-            save_audit_frame("14_pause", mem, surface);
-            puts("DD2 audit pass 1 completed; testing clean WM_QUIT shutdown...");
-            dd2_post_quit(process, 0);
-        }
-        if (menu_frames == 430) {
-            CHECK(0 && "WM_QUIT did not exit cleanly");
+        if (process->cheats.double_score) {
+            // Dismiss tutorial ("Skip Tutorial" at 715,520 -> confirm "Yes" at 305,396),
+            // wait for seated party to finish reading menus, then click table (565,285)
+            // so Flo walks over (Turbo Flo) & takes their order (2x Score),
+            // then click the ticket wheel (305,165) to trigger Instant Cook!
+            click_at(process, 715, 520, &menu_frames, 386); // Skip Tutorial
+            click_at(process, 305, 396, &menu_frames, 400); // Confirm "Yes"
+            click_at(process, 565, 285, &menu_frames, 490); // Click table
+            click_at(process, 565, 285, &menu_frames, 560); // Click table (after menu read)
+            click_at(process, 565, 285, &menu_frames, 630); // Click table
+            click_at(process, 565, 285, &menu_frames, 700); // Click table
+            click_at(process, 305, 165, &menu_frames, 740); // Ticket wheel
+            click_at(process, 715, 570, &menu_frames, 790); // Pause button
+            if (menu_frames == 806) {
+                puts("DD2 cheats playtest completed; testing clean WM_QUIT shutdown...");
+                dd2_post_quit(process, 0);
+            }
+            if (menu_frames == 836) {
+                CHECK(0 && "WM_QUIT did not exit cleanly");
+            }
+        } else {
+            click_at(process, 715, 570, &menu_frames, 384); // Pause button
+            if (menu_frames == 400) {
+                CHECK(frame_hash(mem, surface) != gameplay_action_hash);
+                save_audit_frame("14_pause", mem, surface);
+                puts("DD2 audit pass 1 completed; testing clean WM_QUIT shutdown...");
+                dd2_post_quit(process, 0);
+            }
+            if (menu_frames == 430) {
+                CHECK(0 && "WM_QUIT did not exit cleanly");
+            }
         }
     } else if (run_mode == 4) {
         // Audit Pass 2 (with persisted save from Pass 1):
@@ -527,6 +550,75 @@ void dd2_idle(DD2Process* process) {
             CHECK(0 && "Audit pass 2 WM_QUIT did not exit cleanly");
         }
     }
+}
+
+static void fake_add_score_dd2(CpuContext* ctx) {
+    int32_t cur = (int32_t)mem_rd32(ctx->mem, ctx->ecx);
+    mem_wr32(ctx->mem, ctx->ecx, (uint32_t)(cur + 100));
+    (void)pop32(ctx);
+    ctx->esp += 12u;
+}
+
+static void verify_dd2_cheat_hooks(DD2Process* p) {
+    CpuContext* cpu = &p->cpu;
+    CpuContext saved = *cpu;
+    uint32_t obj = 0x00080000u;
+    memset(cpu->mem + obj, 0, 0x100u);
+    p->cheats.freeze_patience = true;
+    p->cheats.turbo_flo = true;
+    p->cheats.instant_cook = true;
+    p->cheats.instant_refills = true;
+    p->cheats.double_score = true;
+    p->cheats.unlock_all = true;
+
+    // 1. Freeze patience (TParty::LoseHeart ret 0xc, returns al=1)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 1u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x00428620u, NULL));
+    CHECK(cpu->esp == 0x000ff000u && cpu->eax == 1u && p->cheats.hit_freeze_patience == 1u);
+
+    // 2. Turbo Flo (TPath::Advance [esp+0x14] *= 2.0f)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 120.0f);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x0042AB80u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
+
+    // 3. Instant cook (TOrder::Update [esp+4] *= 20.0f only while cooking)
+    cpu->ecx = obj;
+    mem_wr8(cpu->mem, obj + 0x34u, 1u);
+    mem_wr_f32(cpu->mem, obj + 0x48u, 1.0f);
+    mem_wr_f32(cpu->mem, obj + 0x4cu, 5.0f);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x00414500u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+
+    // 4. Instant refills (TDrinkStation::Update [esp+4] *= 20.0f)
+    mem_wr8(cpu->mem, obj + 0x44u, 1u);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x0040D240u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_refills == 1u);
+
+    // 5. 2x Score & Tips (TScoreManager::AddScore)
+    mem_wr32(cpu->mem, obj, 500u);
+    cpu->ecx = obj;
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x00430660u, fake_add_score_dd2));
+    CHECK(mem_rd32(cpu->mem, obj) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+
+    // 6. Unlock all levels & bonus
+    cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x00431E30u, NULL));
+    CHECK(cpu->eax == 50u && cpu->esp == 0x000ff000u);
+    push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x00431E80u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u);
+
+    memset(&p->cheats, 0, sizeof(p->cheats));
+    *cpu = saved;
 }
 
 static void boot(DD2Process* process, const char* folder) {
@@ -610,6 +702,31 @@ int main(int argc, char** argv) {
         CHECK(pf);
         CHECK(fseek(pf, 0, SEEK_END) == 0 && ftell(pf) > 400);
         CHECK(fclose(pf) == 0);
+    } else if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--cheats")) {
+        verify_dd2_cheat_hooks(&process);
+        mkdir(argv[3], 0755);
+        if (argc == 5) audit_dir = argv[4];
+        run_mode = 3;
+        process.test_graphics = true;
+        process.audio_enabled = true;
+        process.save_dir = argv[3];
+        process.cheats.freeze_patience = true;
+        process.cheats.turbo_flo = true;
+        process.cheats.instant_cook = true;
+        process.cheats.instant_refills = true;
+        process.cheats.double_score = true;
+        process.cheats.unlock_all = true;
+        char prefs[1024];
+        snprintf(prefs, sizeof(prefs), "%s/prefs.dat", argv[3]);
+        remove(prefs);
+        boot(&process, argv[2]);
+        printf("DD2 live cheat hits: unlock=%u turbo=%u score=%u cook=%u\n",
+               process.cheats.hit_unlock_all, process.cheats.hit_turbo_flo,
+               process.cheats.hit_double_score, process.cheats.hit_instant_cook);
+        CHECK(process.cheats.hit_unlock_all > 0u);
+        CHECK(process.cheats.hit_turbo_flo > 0u);
+        CHECK(process.cheats.hit_double_score > 0u);
+        puts("DD2 cheats verification passed.");
     } else {
         CHECK(argc == 1);
     }

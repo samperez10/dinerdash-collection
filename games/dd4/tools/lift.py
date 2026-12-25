@@ -39,6 +39,16 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     # 0x005a8400 is LuaJIT 1.1's x86 JIT backend check; returning 1 (JIT_S_CPU_UNSUPPORTED)
     # disables runtime x86 code generation so Lua scripts run in LuaJIT's portable C interpreter.
+    dd4_exe_hooks = {
+        0x006B7EF0,  # TParty::LoseHeart (Freeze Patience)
+        0x006B4AC0,  # TPath::Advance (Turbo Flo)
+        0x00718370,  # TOven::Update (Instant Cook)
+        0x00736410,  # TDrinkStation::Update (Instant Refills)
+        0x006B1350,  # TPodium::Update (Instant Refills)
+        0x0069B850,  # TScoreManager::AddTipScore (2x Score & Tips)
+        0x0069BD00,  # TScoreManager::AddActionScore (2x Score & Tips)
+        0x0068D680,  # IsCheatModeEnabled (Built-in PlayFirst Cheats)
+    }
     result = lift_module(
         exe,
         "exe",
@@ -50,6 +60,7 @@ def main() -> None:
         static_setjmp_va=0x0065434C,
         static_longjmp_va=0x00654472,
         return_const_vas={0x005A8400: 1},
+        hook_vas=dd4_exe_hooks,
     )
 
     header = [

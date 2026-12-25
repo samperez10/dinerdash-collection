@@ -41,23 +41,42 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
         }
 
         const val PREFS_NAME = "dd5_android_prefs"
+        private const val COLLECTION_PREFS = "collection"
         const val KEY_ASPECT_FILL = "aspect_fill"
         private const val KEY_HIDE_CURSOR = "hide_cursor"
         private const val KEY_DRAG_LIFT = "drag_lift"
+        private const val KEY_MUTED = "muted"
+        private const val KEY_CHEATS_ENABLED = "cheats_enabled"
+        private const val KEY_FREEZE_PATIENCE = "cheat_freeze_patience"
+        private const val KEY_TURBO_FLO = "cheat_turbo_flo"
+        private const val KEY_INSTANT_COOK = "cheat_instant_cook"
+        private const val KEY_INSTANT_REFILLS = "cheat_instant_refills"
+        private const val KEY_DOUBLE_SCORE = "cheat_double_score"
+        private const val KEY_UNLOCK_ALL = "cheat_unlock_all"
 
         private const val GAME_W = 800
         private const val GAME_H = 600
         private const val DRAG_LIFT_STAGE_PX = 28
         private const val BTN_LEFT = 0
 
-        // Win32 virtual key codes expected by PlayFirst Playground 5.0
         private const val VK_BACK = 0x08
         private const val VK_RETURN = 0x0D
 
-        // UI state bitmask matching DD1/DD2/DD3 activities & dd5_android_jni.cpp
         private const val UI_TEXT_INPUT = 1 shl 2
         private const val UI_DRAGGING_PARTY = 1 shl 3
         private const val UI_QUIT_REQUESTED = 1 shl 5
+
+        private const val CHEAT_FREEZE_PATIENCE = 1 shl 0
+        private const val CHEAT_TURBO_FLO = 1 shl 1
+        private const val CHEAT_INSTANT_COOK = 1 shl 2
+        private const val CHEAT_INSTANT_REFILLS = 1 shl 3
+        private const val CHEAT_DOUBLE_SCORE = 1 shl 4
+        private const val CHEAT_UNLOCK_ALL = 1 shl 5
+        private const val CHEAT_DEV_MODE = 1 shl 6
+
+        private const val ACTION_WIN_LEVEL = 1
+        private const val ACTION_UNLOCK_OUTFITS = 2
+        private const val ACTION_ADD_CASH = 3
     }
 
     private external fun nativeStartGame(
@@ -75,6 +94,9 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
     private external fun nativeSetPaused(sessionId: Long, paused: Boolean)
     private external fun nativeSetAspectFill(sessionId: Long, fill: Boolean)
     private external fun nativeSetHideCursor(sessionId: Long, hide: Boolean)
+    private external fun nativeSetMuted(sessionId: Long, muted: Boolean)
+    private external fun nativeSetCheatFlags(sessionId: Long, flags: Int)
+    private external fun nativeTriggerCheatAction(sessionId: Long, action: Int)
     private external fun nativeMapTouch(sx: Float, sy: Float): Int
     private external fun nativeSendMouseMove(sessionId: Long, gx: Int, gy: Int)
     private external fun nativeSendMouseButton(sessionId: Long, btn: Int, down: Boolean, gx: Int, gy: Int)
@@ -104,6 +126,16 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
     private var aspectFill = true
     private var hideCursor = true
     private var dragLift = true
+    private var muted = false
+    private var keepScreenAwake = true
+    private var confirmExit = true
+    private var cheatsEnabled = false
+    private var freezePatience = false
+    private var turboFlo = false
+    private var instantCook = false
+    private var instantRefills = false
+    private var doubleScore = false
+    private var unlockAll = false
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -133,8 +165,15 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
                 floatingMenu.updateState(
                     FloatingMenuOverlay.State(
                         aspectFill = aspectFill,
+                        muted = muted,
                         hideCursor = hideCursor,
-                        dragLift = dragLift
+                        cheatsEnabled = cheatsEnabled,
+                        freezePatience = freezePatience,
+                        turboFlo = turboFlo,
+                        instantCook = instantCook,
+                        instantRefills = instantRefills,
+                        doubleScore = doubleScore,
+                        unlockAll = unlockAll
                     )
                 )
             }
@@ -144,12 +183,12 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         saveDir = File(filesDir, "dd5_save").apply {
             mkdirs()
             File(this, "playfirst/diner-dash-5-boom-collectors").mkdirs()
         }
         loadPrefs()
+        applyKeepScreenAwake()
 
         rootFrame = FrameLayout(this)
         surfaceView = GameSurfaceView(
@@ -178,22 +217,71 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
                 override fun onToggleAspectFill(fill: Boolean) {
                     aspectFill = fill
                     savePrefs()
-                    if (nativeLoaded && gameStarted) nativeSetAspectFill(sessionId, fill)
+                    if (nativeLoaded && gameStarted && sessionId != 0L) nativeSetAspectFill(sessionId, fill)
+                }
+                override fun onToggleMuted(isMuted: Boolean) {
+                    muted = isMuted
+                    savePrefs()
+                    if (nativeLoaded && gameStarted && sessionId != 0L) nativeSetMuted(sessionId, isMuted)
                 }
                 override fun onToggleHideCursor(hide: Boolean) {
                     hideCursor = hide
                     savePrefs()
-                    if (nativeLoaded && gameStarted) nativeSetHideCursor(sessionId, hide)
+                    if (nativeLoaded && gameStarted && sessionId != 0L) nativeSetHideCursor(sessionId, hide)
                 }
-                override fun onToggleDragLift(enabled: Boolean) {
-                    dragLift = enabled
+                override fun onToggleFreezePatience(enabled: Boolean) {
+                    freezePatience = enabled
                     savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onToggleTurboFlo(enabled: Boolean) {
+                    turboFlo = enabled
+                    savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onToggleInstantCook(enabled: Boolean) {
+                    instantCook = enabled
+                    savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onToggleInstantRefills(enabled: Boolean) {
+                    instantRefills = enabled
+                    savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onToggleDoubleScore(enabled: Boolean) {
+                    doubleScore = enabled
+                    savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onToggleUnlockAll(enabled: Boolean) {
+                    unlockAll = enabled
+                    savePrefs()
+                    pushCheatFlags()
+                }
+                override fun onWinLevel() {
+                    if (nativeLoaded && gameStarted && sessionId != 0L && cheatsEnabled) {
+                        nativeTriggerCheatAction(sessionId, ACTION_WIN_LEVEL)
+                    }
+                }
+                override fun onUnlockOutfits() {
+                    if (nativeLoaded && gameStarted && sessionId != 0L && cheatsEnabled) {
+                        nativeTriggerCheatAction(sessionId, ACTION_UNLOCK_OUTFITS)
+                    }
+                }
+                override fun onAddCash() {
+                    if (nativeLoaded && gameStarted && sessionId != 0L && cheatsEnabled) {
+                        nativeTriggerCheatAction(sessionId, ACTION_ADD_CASH)
+                    }
+                }
+                override fun onExitToLauncher() {
+                    requestExit()
                 }
                 override fun onMenuDismissed() {
                     applyImmersiveFullscreen()
                 }
             },
-            FloatingMenuOverlay.Capabilities.DD2
+            FloatingMenuOverlay.Capabilities.DD5
         )
 
         val match = FrameLayout.LayoutParams(
@@ -224,14 +312,43 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun buildCheatMask(): Int {
+        if (!cheatsEnabled) return 0
+        var mask = CHEAT_DEV_MODE
+        if (freezePatience) mask = mask or CHEAT_FREEZE_PATIENCE
+        if (turboFlo) mask = mask or CHEAT_TURBO_FLO
+        if (instantCook) mask = mask or CHEAT_INSTANT_COOK
+        if (instantRefills) mask = mask or CHEAT_INSTANT_REFILLS
+        if (doubleScore) mask = mask or CHEAT_DOUBLE_SCORE
+        if (unlockAll) mask = mask or CHEAT_UNLOCK_ALL
+        return mask
+    }
+
+    private fun pushCheatFlags() {
+        if (nativeLoaded && gameStarted && sessionId != 0L) {
+            nativeSetCheatFlags(sessionId, buildCheatMask())
+        }
+    }
+
+    private fun applyKeepScreenAwake() {
+        if (keepScreenAwake) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         loadPrefs()
+        applyKeepScreenAwake()
         sessionStartMs = SystemClock.elapsedRealtime()
         applyImmersiveFullscreen()
         if (nativeLoaded && gameStarted && sessionId != 0L) {
             nativeSetAspectFill(sessionId, aspectFill)
             nativeSetHideCursor(sessionId, hideCursor)
+            nativeSetMuted(sessionId, muted)
+            pushCheatFlags()
             nativeSetPaused(sessionId, false)
         }
         uiHandler.removeCallbacks(pollRunnable)
@@ -246,7 +363,7 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
         if (sessionStartMs > 0L) {
             val elapsed = (SystemClock.elapsedRealtime() - sessionStartMs).coerceAtLeast(0L)
             sessionStartMs = 0L
-            val stats = getSharedPreferences("collection", Context.MODE_PRIVATE)
+            val stats = getSharedPreferences(COLLECTION_PREFS, Context.MODE_PRIVATE)
             stats.edit().putLong("dd5.played", stats.getLong("dd5.played", 0L) + elapsed).apply()
         }
         if (nativeLoaded && gameStarted && sessionId != 0L) {
@@ -292,6 +409,14 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
         }
         if (isImeCurrentlyVisible()) {
             hideSoftKeyboard()
+            return
+        }
+        requestExit()
+    }
+
+    private fun requestExit() {
+        if (!confirmExit) {
+            finish()
             return
         }
         if (exitDialog?.isShowing == true) {
@@ -340,6 +465,10 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
         if (!gameStarted) {
             gameStarted = true
             sessionId = nativeStartGame(assets, saveDir.absolutePath, holder.surface, w, h, aspectFill, hideCursor)
+            if (sessionId != 0L) {
+                nativeSetMuted(sessionId, muted)
+                pushCheatFlags()
+            }
         } else if (sessionId != 0L) {
             nativeSurfaceCreated(sessionId, holder.surface, w, h)
         }
@@ -441,10 +570,21 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun loadPrefs() {
+        val c = getSharedPreferences(COLLECTION_PREFS, Context.MODE_PRIVATE)
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        aspectFill = prefs.getBoolean(KEY_ASPECT_FILL, true)
-        hideCursor = prefs.getBoolean(KEY_HIDE_CURSOR, true)
-        dragLift = prefs.getBoolean(KEY_DRAG_LIFT, true)
+        aspectFill = prefs.getBoolean(KEY_ASPECT_FILL, c.getBoolean("default.aspect_fill", true))
+        hideCursor = prefs.getBoolean(KEY_HIDE_CURSOR, c.getBoolean("default.hide_cursor", true))
+        dragLift = prefs.getBoolean(KEY_DRAG_LIFT, c.getBoolean("default.drag_lift", true))
+        muted = prefs.getBoolean(KEY_MUTED, c.getBoolean("default.muted", false))
+        keepScreenAwake = c.getBoolean("keep_screen_awake", true)
+        confirmExit = c.getBoolean("confirm_exit", true)
+        cheatsEnabled = prefs.getBoolean(KEY_CHEATS_ENABLED, c.getBoolean("default.cheats_enabled", false))
+        freezePatience = prefs.getBoolean(KEY_FREEZE_PATIENCE, false)
+        turboFlo = prefs.getBoolean(KEY_TURBO_FLO, false)
+        instantCook = prefs.getBoolean(KEY_INSTANT_COOK, false)
+        instantRefills = prefs.getBoolean(KEY_INSTANT_REFILLS, false)
+        doubleScore = prefs.getBoolean(KEY_DOUBLE_SCORE, false)
+        unlockAll = prefs.getBoolean(KEY_UNLOCK_ALL, false)
     }
 
     private fun savePrefs() {
@@ -452,6 +592,13 @@ class DD5Activity : Activity(), SurfaceHolder.Callback {
             .putBoolean(KEY_ASPECT_FILL, aspectFill)
             .putBoolean(KEY_HIDE_CURSOR, hideCursor)
             .putBoolean(KEY_DRAG_LIFT, dragLift)
+            .putBoolean(KEY_MUTED, muted)
+            .putBoolean(KEY_FREEZE_PATIENCE, freezePatience)
+            .putBoolean(KEY_TURBO_FLO, turboFlo)
+            .putBoolean(KEY_INSTANT_COOK, instantCook)
+            .putBoolean(KEY_INSTANT_REFILLS, instantRefills)
+            .putBoolean(KEY_DOUBLE_SCORE, doubleScore)
+            .putBoolean(KEY_UNLOCK_ALL, unlockAll)
             .apply()
     }
 

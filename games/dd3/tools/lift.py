@@ -36,7 +36,16 @@ def main() -> None:
 
     exe = pefile.PE(str(exe_path))
     args.out.mkdir(parents=True, exist_ok=True)
-    result = lift_module(exe, "exe", args.out / "exe", set(), {}, NUM_TUS, prefix="dd3")
+    dd3_exe_hooks = {
+        0x00438C50,  # TParty::LoseHeart (Freeze Patience)
+        0x0043B670,  # TPath::Advance (Turbo Flo)
+        0x0041CA90,  # TOrder::Update (Instant Cook)
+        0x00411400,  # TDrinkStation::Update (Instant Refills)
+        0x00443A70,  # TScoreManager::AddScore (2x Score & Tips)
+        0x00447070,  # GetNumUnlockedLevels (Unlock All)
+        0x004470B0,  # GetBonusLevelsUnlocked (Unlock All)
+    }
+    result = lift_module(exe, "exe", args.out / "exe", set(), {}, NUM_TUS, prefix="dd3", hook_vas=dd3_exe_hooks)
 
     header = [
         "#pragma once",

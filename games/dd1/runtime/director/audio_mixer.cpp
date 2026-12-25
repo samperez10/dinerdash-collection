@@ -118,6 +118,16 @@ void AudioMixer::setPaused(bool paused) {
 #endif
 }
 
+void AudioMixer::setMuted(bool muted) {
+    std::lock_guard<std::mutex> lk(mu_);
+    muted_ = muted;
+}
+
+bool AudioMixer::isMuted() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return muted_;
+}
+
 static int clampCh(int ch1Based) {
     return std::clamp(ch1Based - 1, 0, AudioMixer::kNumChannels - 1);
 }
@@ -364,6 +374,11 @@ void AudioMixer::mixFrames(int16_t* outStereo, uint32_t numFrames) {
             acc[f * 2 + 1] += (s0r + (s1r - s0r) * frac) * gain;
             c.playPos += double(c.current.sampleRate) / double(kOutRate);
         }
+    }
+
+    if (muted_) {
+        std::memset(outStereo, 0, numFrames * 2 * sizeof(int16_t));
+        return;
     }
 
     for (uint32_t i = 0; i < numFrames * 2; ++i) {

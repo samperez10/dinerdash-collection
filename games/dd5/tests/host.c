@@ -246,6 +246,73 @@ void dd2_idle(DD2Process* process) {
     menu_frames++;
 }
 
+static void fake_add_score_dd5(CpuContext* ctx) {
+    uint32_t score_va = ctx->ecx + 4u;
+    int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + 100));
+    (void)pop32(ctx);
+    ctx->esp += 16u;
+}
+
+static void verify_dd5_cheat_hooks(DD2Process* p) {
+    CpuContext* cpu = &p->cpu;
+    CpuContext saved = *cpu;
+    uint32_t obj = 0x00080000u;
+    memset(cpu->mem + obj, 0, 0x100u);
+    p->cheats.freeze_patience = true;
+    p->cheats.turbo_flo = true;
+    p->cheats.instant_cook = true;
+    p->cheats.double_score = true;
+    p->cheats.unlock_all = true;
+    p->cheats.cheat_mode = true;
+
+    // 1. Freeze patience (TParty::LoseHeart ret 0xc)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 1u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x0049BE40u, NULL));
+    CHECK(cpu->esp == 0x000ff000u && p->cheats.hit_freeze_patience == 1u);
+
+    // 2. Turbo Flo (TPath::Advance [esp+0x14] *= 2.0f)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 120.0f);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x004A8CC0u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
+
+    // 3. Instant cook (TOven::Update [esp+4] *= 20.0f)
+    cpu->ecx = obj;
+    mem_wr8(cpu->mem, obj + 0xd8u, 1u);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x0043E750u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+
+    // 4. 2x Score & Tips (TScoreManager::AddActionScore)
+    mem_wr32(cpu->mem, obj + 4u, 500u);
+    cpu->ecx = obj;
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C1730u, fake_add_score_dd5));
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+
+    // 5. Unlock all levels (ret 8) & endless (ret 4)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004CABE0u, NULL));
+    CHECK(cpu->eax == 50u && cpu->esp == 0x000ff000u);
+    push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x00484590u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u);
+
+    // 6. Built-in cheat mode (IsCheatModeEnabled ret 0)
+    cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C7190u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && p->cheats.hit_cheat_mode == 1u);
+
+    memset(&p->cheats, 0, sizeof(p->cheats));
+    *cpu = saved;
+}
+
 static void boot(DD2Process* process, const char* folder) {
     char* assets = realpath(folder, NULL);
     CHECK(assets);
@@ -332,8 +399,28 @@ int main(int argc, char** argv) {
         run_mode = 5;
         process.test_graphics = true;
         boot(&process, argv[2]);
+    } else if (argc == 4 && !strcmp(argv[1], "--cheats")) {
+        verify_dd5_cheat_hooks(&process);
+        run_mode = 3;
+        process.test_graphics = true;
+        process.save_dir = argv[3];
+        process.cheats.freeze_patience = true;
+        process.cheats.turbo_flo = true;
+        process.cheats.instant_cook = true;
+        process.cheats.double_score = true;
+        process.cheats.unlock_all = true;
+        process.cheats.cheat_mode = true;
+        char db_path[1024];
+        snprintf(db_path, sizeof(db_path), "%s/playfirst/diner-dash-5-boom-collectors/prefsdb.dat", argv[3]);
+        remove(db_path);
+        boot(&process, argv[2]);
+        printf("DD5 live cheat hits: unlock=%u turbo=%u score=%u cheat_mode=%u\n",
+               process.cheats.hit_unlock_all, process.cheats.hit_turbo_flo,
+               process.cheats.hit_double_score, process.cheats.hit_cheat_mode);
+        CHECK(process.cheats.hit_unlock_all > 0u || process.cheats.hit_double_score > 0u || process.cheats.hit_turbo_flo > 0u);
+        puts("DD5 cheats verification passed.");
     } else {
-        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--audit2|--audio <assets_dir> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--audit2|--audio|--cheats <assets_dir> ...\n", argv[0]);
         return 1;
     }
 

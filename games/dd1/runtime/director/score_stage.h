@@ -131,6 +131,10 @@ public:
     bool freezePatience() const { return freezePatience_; }
     void setTurboFlo(bool enabled);
     bool turboFlo() const { return turboFlo_; }
+    void setInstantCook(bool enabled) { instantCook_ = enabled; }
+    bool instantCook() const { return instantCook_; }
+    void setDoubleScore(bool enabled);
+    bool doubleScore() const { return doubleScore_; }
 
     // Renderable sprite list sorted by locZ / channel
     std::vector<int> collectDrawOrder() const;
@@ -177,6 +181,9 @@ private:
     bool cheatMode_ = false;
     bool freezePatience_ = false;
     bool turboFlo_ = false;
+    bool instantCook_ = false;
+    bool doubleScore_ = false;
+    int lastLevelScore_ = -1;
 };
 
 } // namespace dd

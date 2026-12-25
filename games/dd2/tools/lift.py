@@ -605,10 +605,12 @@ class Lifter:
         static_setjmp_va: int = 0x1009C0B4,
         static_longjmp_va: int = 0x1009C0AD,
         return_const_vas: Optional[Dict[int, int]] = None,
+        hook_vas: Optional[Set[int]] = None,
     ) -> None:
         self.static_setjmp_va = static_setjmp_va
         self.static_longjmp_va = static_longjmp_va
         self.return_const_vas: Dict[int, int] = return_const_vas or {}
+        self.hook_vas: Set[int] = set(hook_vas or ())
         self.tdata: bytes = disc["tdata"]
         self.tdata_mv = memoryview(self.tdata)
         self.insn_size: bytearray = disc["insn_size"]
@@ -1485,7 +1487,19 @@ class Lifter:
             lines.append(f"    jmp_buf _recomp_jb[{self._fn_setjmp_count}];")
         lines.extend(body_lines)
         lines.append("}")
-        return "\n".join(lines), len(vas)
+        code = "\n".join(lines)
+        if entry in self.hook_vas:
+            sig = f"void sub_{entry:06x}(CpuContext* ctx)"
+            orig_sig = f"static void sub_{entry:06x}_orig(CpuContext* ctx)"
+            code = (
+                f"{orig_sig};\n"
+                f"{sig} {{\n"
+                f"    if (recomp_cheat_hook(ctx, 0x{entry:08x}u, sub_{entry:06x}_orig)) return;\n"
+                f"    sub_{entry:06x}_orig(ctx);\n"
+                f"}}\n"
+                + code.replace(sig, orig_sig, 1)
+            )
+        return code, len(vas)
 
 
 def lift_module(
@@ -1499,6 +1513,7 @@ def lift_module(
     static_setjmp_va=0x1009C0B4,
     static_longjmp_va=0x1009C0AD,
     return_const_vas=None,
+    hook_vas=None,
 ):
     disc = discover_image(pe, seeds)
     missing = (seeds | {disc["oep"]}) - disc["func_entries"]
@@ -1509,6 +1524,7 @@ def lift_module(
         static_setjmp_va=static_setjmp_va,
         static_longjmp_va=static_longjmp_va,
         return_const_vas=return_const_vas,
+        hook_vas=hook_vas,
     )
     image = bytearray(pe.get_memory_mapped_image())
     image.extend(bytes(pe.OPTIONAL_HEADER.SizeOfImage - len(image)))
@@ -1673,11 +1689,20 @@ def main():
     slots = {item["slot"]: item for item in bindings(exe, dll)}
     args.out.mkdir(parents=True, exist_ok=True)
     header = ["#pragma once"]
-    for module, image, seeds, imports in (
-        ("exe", exe, set(), slots),
-        ("dll", dll, set(targets), {}),
+    dd2_exe_hooks = {
+        0x00428620,  # TParty::LoseHeart (Freeze Patience)
+        0x0042AB80,  # TPath::Advance (Turbo Flo)
+        0x00414500,  # TOrder::Update (Instant Cook)
+        0x0040D240,  # TDrinkStation::Update (Instant Refills)
+        0x00430660,  # TScoreManager::AddScore (2x Score & Tips)
+        0x00431E30,  # GetNumUnlockedLevels (Unlock All)
+        0x00431E80,  # GetBonusLevelsUnlocked (Unlock All)
+    }
+    for module, image, seeds, imports, hooks in (
+        ("exe", exe, set(), slots, dd2_exe_hooks),
+        ("dll", dll, set(targets), {}, None),
     ):
-        result = lift_module(image, module, args.out / module, seeds, imports, NUM_TUS)
+        result = lift_module(image, module, args.out / module, seeds, imports, NUM_TUS, hook_vas=hooks)
         for key in ("image_base", "image_size"):
             header.append(f"#define DD2_{module.upper()}_{key.upper()} 0x{result[key]:08x}u")
         header.append(f"#define DD2_{module.upper()}_ENTRY {result['oep']}u")

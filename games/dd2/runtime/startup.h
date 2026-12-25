@@ -86,10 +86,28 @@ typedef struct PFGameConfig {
     void (*tick_workers)(struct DD2Process* process);
 } PFGameConfig;
 
+typedef struct DD2CheatFlags {
+    bool freeze_patience;
+    bool turbo_flo;
+    bool instant_cook;
+    bool instant_refills;
+    bool double_score;
+    bool unlock_all;
+    bool cheat_mode;
+    uint32_t hit_freeze_patience;
+    uint32_t hit_turbo_flo;
+    uint32_t hit_instant_cook;
+    uint32_t hit_instant_refills;
+    uint32_t hit_double_score;
+    uint32_t hit_unlock_all;
+    uint32_t hit_cheat_mode;
+} DD2CheatFlags;
+
 // One process and its main thread.
 typedef struct DD2Process {
     CpuContext cpu;
     PFGameConfig cfg;
+    DD2CheatFlags cheats;
     struct {
         uint32_t refs, entries;
     } palettes[DD2_MAX_SURFACES];
@@ -193,6 +211,7 @@ bool dd2_audio_dispatch(DD2Process* process, uint32_t va);
 void dd2_audio_tick(DD2Process* process);
 void dd2_audio_mix(DD2Process* process, int16_t* out_stereo, uint32_t frame_count, uint32_t out_sample_rate);
 void dd2_audio_set_paused(DD2Process* process, bool paused);
+void dd2_audio_set_muted(DD2Process* process, bool muted);
 void dd2_audio_destroy(DD2Process* process);
 
 // Message queue helpers (called by host tests or Android JNI)

@@ -37,6 +37,16 @@ def main() -> None:
 
     exe = pefile.PE(str(exe_path))
     args.out.mkdir(parents=True, exist_ok=True)
+    dd5_exe_hooks = {
+        0x0049BE40,  # TParty::LoseHeart (Freeze Patience)
+        0x004A8CC0,  # TPath::Advance (Turbo Flo)
+        0x0043E750,  # TOven::Update (Instant Cook)
+        0x004C1730,  # TScoreManager::AddActionScore (2x Score & Tips)
+        0x004C25E0,  # TScoreManager::AddTipScore (2x Score & Tips)
+        0x004CABE0,  # GetNumUnlockedLevels (Unlock All)
+        0x00484590,  # GetEndlessUnlocked (Unlock All)
+        0x004C7190,  # IsCheatModeEnabled (Built-in PlayFirst Cheats + Cash)
+    }
     result = lift_module(
         exe,
         "exe",
@@ -47,6 +57,7 @@ def main() -> None:
         prefix="dd5",
         static_setjmp_va=0x0060BEC0,
         static_longjmp_va=0x0060BE0C,
+        hook_vas=dd5_exe_hooks,
     )
 
     header = [

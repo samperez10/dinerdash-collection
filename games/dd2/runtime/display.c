@@ -227,6 +227,11 @@ static void d3d_method(DD2Process* process, uint32_t method) {
     }
 }
 
+static inline uint32_t div255_round(uint32_t x) {
+    uint32_t t = x + 128u;
+    return (t + (t >> 8)) >> 8;
+}
+
 static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, bool enabled, uint32_t dest_blend) {
     if (!enabled)
         return src;
@@ -235,9 +240,9 @@ static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, bool enabled, uin
         return dst;
     if (dest_blend == 2u) {
         // D3DBLEND_ONE (additive glow/sparkles): dst + src * src_alpha
-        uint32_t r = ((dst >> 16) & 255u) + ((((src >> 16) & 255u) * a + 127u) / 255u);
-        uint32_t g = ((dst >> 8) & 255u) + ((((src >> 8) & 255u) * a + 127u) / 255u);
-        uint32_t b = (dst & 255u) + (((src & 255u) * a + 127u) / 255u);
+        uint32_t r = ((dst >> 16) & 255u) + div255_round(((src >> 16) & 255u) * a);
+        uint32_t g = ((dst >> 8) & 255u) + div255_round(((src >> 8) & 255u) * a);
+        uint32_t b = (dst & 255u) + div255_round((src & 255u) * a);
         if (r > 255u) r = 255u;
         if (g > 255u) g = 255u;
         if (b > 255u) b = 255u;
@@ -250,7 +255,7 @@ static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, bool enabled, uin
     rb = (rb + ((rb >> 8) & 0x00ff00ffu)) >> 8;
     uint32_t g = (src & 0x0000ff00u) * a + (dst & 0x0000ff00u) * ia + 0x00008000u;
     g = (g + (g >> 8)) >> 8;
-    uint32_t oa = (a * a + (dst >> 24) * ia + 127u) / 255u;
+    uint32_t oa = div255_round(a * a + (dst >> 24) * ia);
     return (oa << 24) | (rb & 0x00ff00ffu) | (g & 0x0000ff00u);
 }
 
@@ -565,7 +570,7 @@ static void triangle(DD2Process* p, Vertex a, Vertex b, Vertex c) {
                     unsigned color = (unsigned)(fa * ((a.diffuse >> k) & 255u) +
                                                 fb * ((b.diffuse >> k) & 255u) +
                                                 fc * ((c.diffuse >> k) & 255u) + 0.5f);
-                    src |= ((color * ((sample >> k) & 255u) + 127u) / 255u) << k;
+                    src |= div255_round(color * ((sample >> k) & 255u)) << k;
                 }
             }
             if (!blend_on)

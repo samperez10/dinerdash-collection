@@ -280,6 +280,13 @@ void dd2_idle(DD2Process* process) {
             }
             printf("DD6 audio check: energy=%lld\n", (long long)energy);
             CHECK(energy > 100000);
+            dd2_audio_set_muted(process, true);
+            dd2_audio_mix(process, pcm, 1024, 44100);
+            int64_t mute_only_energy = 0;
+            for (int i = 0; i < 2048; i++)
+                mute_only_energy += abs((int)pcm[i]);
+            CHECK(mute_only_energy == 0);
+            dd2_audio_set_muted(process, false);
             dd2_audio_set_paused(process, true);
             dd2_audio_mix(process, pcm, 1024, 44100);
             int64_t mute_energy = 0;
@@ -290,6 +297,72 @@ void dd2_idle(DD2Process* process) {
             pg50_abort_to_main(process, 1);
         }
     }
+}
+
+static void fake_add_score_dd6(CpuContext* ctx) {
+    uint32_t score_va = ctx->ecx + 4u;
+    int32_t cur = (int32_t)mem_rd32(ctx->mem, score_va);
+    mem_wr32(ctx->mem, score_va, (uint32_t)(cur + 100));
+    (void)pop32(ctx);
+    ctx->esp += 16u;
+}
+
+static void verify_dd6_cheat_hooks(DD2Process* p) {
+    CpuContext* cpu = &p->cpu;
+    CpuContext saved = *cpu;
+    uint32_t obj = 0x00080000u;
+    memset(cpu->mem + obj, 0, 0x100u);
+    p->cheats.freeze_patience = true;
+    p->cheats.turbo_flo = true;
+    p->cheats.instant_cook = true;
+    p->cheats.instant_refills = true;
+    p->cheats.double_score = true;
+    p->cheats.cheat_mode = true;
+
+    // 1. Freeze patience (TParty::LoseHeart ret 0xc, returns al=1)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 1u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004A4560u, NULL));
+    CHECK(cpu->esp == 0x000ff000u && cpu->eax == 1u && p->cheats.hit_freeze_patience == 1u);
+
+    // 2. Turbo Flo (TPath::Advance [esp+0x14] *= 2.0f)
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 120.0f);
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x004AA1A0u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 0x14u) == 240.0f && p->cheats.hit_turbo_flo == 1u);
+
+    // 3. Instant cook (TOven::Update [esp+4] *= 20.0f)
+    cpu->ecx = obj;
+    mem_wr8(cpu->mem, obj + 0x70u, 1u);
+    mem_wr8(cpu->mem, obj + 0x71u, 1u);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x00449C00u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_cook == 1u);
+
+    // 4. Instant refills (TDrinkStation::Update [esp+4] *= 20.0f)
+    mem_wr8(cpu->mem, obj + 0x50u, 1u);
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); mem_wr_f32(cpu->mem, cpu->esp, 0.1f); push32(cpu, 0xdeadbeefu);
+    CHECK(!recomp_cheat_hook(cpu, 0x00428860u, NULL));
+    CHECK(mem_rd_f32(cpu->mem, cpu->esp + 4u) > 1.9f && p->cheats.hit_instant_refills == 1u);
+
+    // 5. 2x Score & Tips (TScoreManager::AddActionScore)
+    mem_wr32(cpu->mem, obj + 4u, 500u);
+    cpu->ecx = obj;
+    cpu->esp = 0x000ff000u;
+    push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0u); push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C3410u, fake_add_score_dd6));
+    CHECK(mem_rd32(cpu->mem, obj + 4u) == 700u && cpu->esp == 0x000ff000u && p->cheats.hit_double_score == 1u);
+
+    // 6. Built-in cheat mode (IsCheatModeEnabled ret 0)
+    cpu->esp = 0x000ff000u; push32(cpu, 0xdeadbeefu);
+    CHECK(recomp_cheat_hook(cpu, 0x004C8EC0u, NULL));
+    CHECK(cpu->eax == 1u && cpu->esp == 0x000ff000u && p->cheats.hit_cheat_mode == 1u);
+
+    memset(&p->cheats, 0, sizeof(p->cheats));
+    *cpu = saved;
 }
 
 static void boot(DD2Process* process, const char* folder) {
@@ -380,8 +453,27 @@ int main(int argc, char** argv) {
         run_mode = 5;
         process.test_graphics = true;
         boot(&process, argv[2]);
+    } else if (argc == 4 && !strcmp(argv[1], "--cheats")) {
+        verify_dd6_cheat_hooks(&process);
+        run_mode = 3;
+        process.test_graphics = true;
+        process.save_dir = argv[3];
+        process.cheats.freeze_patience = true;
+        process.cheats.turbo_flo = true;
+        process.cheats.instant_cook = true;
+        process.cheats.instant_refills = true;
+        process.cheats.double_score = true;
+        process.cheats.cheat_mode = true;
+        char prefs_path[1024];
+        snprintf(prefs_path, sizeof(prefs_path), "%s/playfirst/dinerdash4flothroughtime/prefs.dat", argv[3]);
+        remove(prefs_path);
+        boot(&process, argv[2]);
+        printf("DD6 live cheat hits: turbo=%u score=%u cheat_mode=%u\n",
+               process.cheats.hit_turbo_flo, process.cheats.hit_double_score, process.cheats.hit_cheat_mode);
+        CHECK(process.cheats.hit_double_score > 0u || process.cheats.hit_turbo_flo > 0u || process.cheats.hit_cheat_mode > 0u);
+        puts("DD6 cheats verification passed.");
     } else {
-        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--audit2|--audio <assets_dir> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s --boot|--display|--playtest|--audit2|--audio|--cheats <assets_dir> ...\n", argv[0]);
         return 1;
     }
     munmap(cpu->mem, DD2_ARENA_SIZE);

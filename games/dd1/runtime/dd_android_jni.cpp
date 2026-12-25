@@ -44,7 +44,10 @@ struct InputEv {
         CheatWinLevel,
         CheatUnlockAll,
         SetFreezePatience,
-        SetTurboFlo
+        SetTurboFlo,
+        SetInstantCook,
+        SetDoubleScore,
+        SetMuted
     } kind;
     int a = 0, b = 0, c = 0;
     bool down = false;
@@ -196,6 +199,15 @@ void gameLoop() {
                     break;
                 case InputEv::Kind::SetTurboFlo:
                     b.engine.setTurboFlo(ev.down);
+                    break;
+                case InputEv::Kind::SetInstantCook:
+                    b.engine.setInstantCook(ev.down);
+                    break;
+                case InputEv::Kind::SetDoubleScore:
+                    b.engine.setDoubleScore(ev.down);
+                    break;
+                case InputEv::Kind::SetMuted:
+                    b.engine.audio().setMuted(ev.down);
                     break;
             }
         }
@@ -426,6 +438,24 @@ JNIEXPORT void JNICALL Java_com_dinerdash_android_GameActivity_nativeSetTurboFlo
     auto& b = bridge();
     std::lock_guard<std::mutex> lk(b.mu);
     b.events.push_back({InputEv::Kind::SetTurboFlo, 0, 0, 0, enabled != JNI_FALSE});
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_android_GameActivity_nativeSetInstantCook(JNIEnv*, jobject, jboolean enabled) {
+    auto& b = bridge();
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.events.push_back({InputEv::Kind::SetInstantCook, 0, 0, 0, enabled != JNI_FALSE});
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_android_GameActivity_nativeSetDoubleScore(JNIEnv*, jobject, jboolean enabled) {
+    auto& b = bridge();
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.events.push_back({InputEv::Kind::SetDoubleScore, 0, 0, 0, enabled != JNI_FALSE});
+}
+
+JNIEXPORT void JNICALL Java_com_dinerdash_android_GameActivity_nativeSetMuted(JNIEnv*, jobject, jboolean muted) {
+    auto& b = bridge();
+    std::lock_guard<std::mutex> lk(b.mu);
+    b.events.push_back({InputEv::Kind::SetMuted, 0, 0, 0, muted != JNI_FALSE});
 }
 
 JNIEXPORT jlong JNICALL Java_com_dinerdash_android_GameActivity_nativeFrameCount(JNIEnv*, jobject) {

@@ -130,12 +130,25 @@ class LauncherActivity : ComponentActivity() {
                 },
                 onDefaultDragLift = { enabled ->
                     preferences.edit().putBoolean("default.drag_lift", enabled).apply()
-                    dd1Prefs.edit().putBoolean("drag_lift", enabled).apply()
-                    dd2Prefs.edit().putBoolean("drag_lift", enabled).apply()
-                    dd3Prefs.edit().putBoolean("drag_lift", enabled).apply()
-                    dd4Prefs.edit().putBoolean("drag_lift", enabled).apply()
-                    dd5Prefs.edit().putBoolean("drag_lift", enabled).apply()
-                    dd6Prefs.edit().putBoolean("drag_lift", enabled).apply()
+                    allGamePrefs().forEach { it.edit().putBoolean("drag_lift", enabled).apply() }
+                    refreshState()
+                },
+                onDefaultMuted = { enabled ->
+                    preferences.edit().putBoolean("default.muted", enabled).apply()
+                    allGamePrefs().forEach { it.edit().putBoolean("muted", enabled).apply() }
+                    refreshState()
+                },
+                onKeepScreenAwake = { enabled ->
+                    preferences.edit().putBoolean("keep_screen_awake", enabled).apply()
+                    refreshState()
+                },
+                onConfirmExit = { enabled ->
+                    preferences.edit().putBoolean("confirm_exit", enabled).apply()
+                    refreshState()
+                },
+                onDefaultCheatsEnabled = { enabled ->
+                    preferences.edit().putBoolean("default.cheats_enabled", enabled).apply()
+                    allGamePrefs().forEach { it.edit().putBoolean("cheats_enabled", enabled).apply() }
                     refreshState()
                 },
                 onGameAspectFill = { id, enabled ->
@@ -148,6 +161,14 @@ class LauncherActivity : ComponentActivity() {
                 },
                 onGameDragLift = { id, enabled ->
                     prefsFor(id).edit().putBoolean("drag_lift", enabled).apply()
+                    refreshState()
+                },
+                onGameMuted = { id, enabled ->
+                    prefsFor(id).edit().putBoolean("muted", enabled).apply()
+                    refreshState()
+                },
+                onGameCheatsEnabled = { id, enabled ->
+                    prefsFor(id).edit().putBoolean("cheats_enabled", enabled).apply()
                     refreshState()
                 },
                 onExportSave = { id ->
@@ -195,6 +216,9 @@ class LauncherActivity : ComponentActivity() {
         refreshState()
     }
 
+    private fun allGamePrefs(): List<SharedPreferences> =
+        listOf(dd1Prefs, dd2Prefs, dd3Prefs, dd4Prefs, dd5Prefs, dd6Prefs)
+
     private fun prefsFor(id: String): SharedPreferences = when (id) {
         "dd2" -> dd2Prefs
         "dd3" -> dd3Prefs
@@ -219,7 +243,11 @@ class LauncherActivity : ComponentActivity() {
         defaults = GlobalDefaults(
             aspectFill = preferences.getBoolean("default.aspect_fill", dd1Prefs.getBoolean("aspect_fill", true)),
             hideCursor = preferences.getBoolean("default.hide_cursor", dd1Prefs.getBoolean("hide_cursor", true)),
-            dragLift = preferences.getBoolean("default.drag_lift", dd1Prefs.getBoolean("drag_lift", true))
+            dragLift = preferences.getBoolean("default.drag_lift", dd1Prefs.getBoolean("drag_lift", true)),
+            muted = preferences.getBoolean("default.muted", false),
+            keepScreenAwake = preferences.getBoolean("keep_screen_awake", true),
+            confirmExit = preferences.getBoolean("confirm_exit", true),
+            cheatsEnabled = preferences.getBoolean("default.cheats_enabled", false)
         )
 
         val dd1Exists = dd1Save.exists()
@@ -240,6 +268,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd1Prefs.getBoolean("aspect_fill", defaults.aspectFill),
                 hideCursor = dd1Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd1Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd1Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd1Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd1.played", 0L),
                 savedAtMs = if (dd1Exists) dd1Save.lastModified() else 0L,
                 saveBytes = if (dd1Exists) dd1Save.length() else 0L
@@ -254,6 +284,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd2Prefs.getBoolean(DD2Activity.KEY_ASPECT_FILL, defaults.aspectFill),
                 hideCursor = dd2Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd2Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd2Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd2Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd2.played", 0L),
                 savedAtMs = if (dd2Exists) dd2Save.lastModified() else 0L,
                 saveBytes = if (dd2Exists) dd2Save.length() else 0L
@@ -268,6 +300,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd3Prefs.getBoolean(DD3Activity.KEY_ASPECT_FILL, defaults.aspectFill),
                 hideCursor = dd3Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd3Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd3Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd3Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd3.played", 0L),
                 savedAtMs = if (dd3Exists) dd3Save.lastModified() else 0L,
                 saveBytes = if (dd3Exists) dd3Save.length() else 0L
@@ -282,6 +316,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd4Prefs.getBoolean(DD4Activity.KEY_ASPECT_FILL, defaults.aspectFill),
                 hideCursor = dd4Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd4Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd4Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd4Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd4.played", 0L),
                 savedAtMs = if (dd4Exists) dd4Save.lastModified() else 0L,
                 saveBytes = if (dd4Exists) dd4Save.length() else 0L
@@ -296,6 +332,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd5Prefs.getBoolean(DD5Activity.KEY_ASPECT_FILL, defaults.aspectFill),
                 hideCursor = dd5Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd5Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd5Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd5Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd5.played", 0L),
                 savedAtMs = if (dd5Exists) dd5Save.lastModified() else 0L,
                 saveBytes = if (dd5Exists) dd5Save.length() else 0L
@@ -310,6 +348,8 @@ class LauncherActivity : ComponentActivity() {
                 aspectFill = dd6Prefs.getBoolean(DD6Activity.KEY_ASPECT_FILL, defaults.aspectFill),
                 hideCursor = dd6Prefs.getBoolean("hide_cursor", defaults.hideCursor),
                 dragLift = dd6Prefs.getBoolean("drag_lift", defaults.dragLift),
+                muted = dd6Prefs.getBoolean("muted", defaults.muted),
+                cheatsEnabled = dd6Prefs.getBoolean("cheats_enabled", defaults.cheatsEnabled),
                 playedMs = preferences.getLong("dd6.played", 0L),
                 savedAtMs = if (dd6Exists) dd6Save.lastModified() else 0L,
                 saveBytes = if (dd6Exists) dd6Save.length() else 0L

@@ -798,9 +798,20 @@ void DirectorEngine::setTurboFlo(bool enabled) {
     }
 }
 
+void DirectorEngine::setDoubleScore(bool enabled) {
+    doubleScore_ = enabled;
+    lastLevelScore_ = -1;
+}
+
 void DirectorEngine::applyRuntimeCheatsTick() {
-    if (!freezePatience_ && !turboFlo_) return;
-    if (currentModeName() != "play") return;
+    if (currentModeName() != "play") {
+        lastLevelScore_ = -1;
+        return;
+    }
+    if (!freezePatience_ && !turboFlo_ && !instantCook_ && !doubleScore_) {
+        lastLevelScore_ = -1;
+        return;
+    }
 
     LVal g = vm_.getGlobal(vm_.internSymbol("glob"));
     if (g.type != LVal::Type::Instance) return;
@@ -845,6 +856,43 @@ void DirectorEngine::applyRuntimeCheatsTick() {
         LVal wg = vm_.getObjProp(gm, vm_.internSymbol("waitingGroups"));
         if (wg.type == LVal::Type::List && wg.listPtr) {
             for (const auto& sg : wg.listPtr->items) resetGroupMood(sg);
+        }
+    }
+
+    if (instantCook_) {
+        LVal kitchen = vm_.getObjProp(rm, vm_.internSymbol("kitchen"));
+        if (kitchen.type == LVal::Type::Instance) {
+            LVal timers = vm_.getObjProp(kitchen, vm_.internSymbol("timers"));
+            uint32_t tlSym = vm_.internSymbol("timeleft");
+            auto fastTimer = [&](const LVal& tm) {
+                if (tm.type == LVal::Type::Instance && tm.instPtr) {
+                    double tl = vm_.getObjProp(tm, tlSym).toFloat();
+                    if (tl > 250.0) {
+                        vm_.setSelfProp(tm.instPtr.get(), tlSym, LVal::makeInt(250));
+                    }
+                }
+            };
+            if (timers.type == LVal::Type::PropList && timers.propListPtr) {
+                for (const auto& kv : timers.propListPtr->entries) fastTimer(kv.second);
+            } else if (timers.type == LVal::Type::List && timers.listPtr) {
+                for (const auto& item : timers.listPtr->items) fastTimer(item);
+            }
+        }
+    }
+
+    if (doubleScore_ && gm.type == LVal::Type::Instance && gm.instPtr) {
+        int curScore = vm_.getObjProp(gm, vm_.internSymbol("levelScore")).toInt();
+        if (lastLevelScore_ < 0 || curScore < lastLevelScore_) {
+            lastLevelScore_ = curScore;
+        } else if (curScore > lastLevelScore_) {
+            int prev = lastLevelScore_;
+            int delta = curScore - prev;
+            int doubled = curScore + delta;
+            LVal scoreArg = LVal::makeInt(doubled);
+            vm_.invokeInstanceHandler(gm.instPtr, vm_.internSymbol("setLevelScore"), &scoreArg, 1);
+            LVal prevArg = LVal::makeInt(prev);
+            vm_.invokeInstanceHandler(gm.instPtr, vm_.internSymbol("showTipProgress"), &prevArg, 1);
+            lastLevelScore_ = doubled;
         }
     }
 }

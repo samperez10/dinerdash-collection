@@ -55,6 +55,8 @@ data class GameEntry(
     val aspectFill: Boolean = true,
     val hideCursor: Boolean = true,
     val dragLift: Boolean = true,
+    val muted: Boolean = false,
+    val cheatsEnabled: Boolean = false,
     val playedMs: Long = 0L,
     val savedAtMs: Long = 0L,
     val saveBytes: Long = 0L
@@ -66,7 +68,11 @@ data class GameEntry(
 data class GlobalDefaults(
     val aspectFill: Boolean = true,
     val hideCursor: Boolean = true,
-    val dragLift: Boolean = true
+    val dragLift: Boolean = true,
+    val muted: Boolean = false,
+    val keepScreenAwake: Boolean = true,
+    val confirmExit: Boolean = true,
+    val cheatsEnabled: Boolean = false
 )
 
 private val TabularStyle = TextStyle(fontFeatureSettings = "tnum")
@@ -82,9 +88,15 @@ fun Collection(
     onDefaultAspectFill: (Boolean) -> Unit,
     onDefaultHideCursor: (Boolean) -> Unit,
     onDefaultDragLift: (Boolean) -> Unit,
+    onDefaultMuted: (Boolean) -> Unit,
+    onKeepScreenAwake: (Boolean) -> Unit,
+    onConfirmExit: (Boolean) -> Unit,
+    onDefaultCheatsEnabled: (Boolean) -> Unit,
     onGameAspectFill: (String, Boolean) -> Unit,
     onGameHideCursor: (String, Boolean) -> Unit,
     onGameDragLift: (String, Boolean) -> Unit,
+    onGameMuted: (String, Boolean) -> Unit,
+    onGameCheatsEnabled: (String, Boolean) -> Unit,
     onExportSave: (String) -> Unit,
     onImportSave: (String) -> Unit,
     onResetSave: (String) -> Unit,
@@ -156,11 +168,14 @@ fun Collection(
                             versionName = versionName,
                             defaults = defaults,
                             games = playableGames,
-                            totalGamesCount = games.size,
                             onTheme = onTheme,
                             onDefaultAspectFill = onDefaultAspectFill,
                             onDefaultHideCursor = onDefaultHideCursor,
                             onDefaultDragLift = onDefaultDragLift,
+                            onDefaultMuted = onDefaultMuted,
+                            onKeepScreenAwake = onKeepScreenAwake,
+                            onConfirmExit = onConfirmExit,
+                            onDefaultCheatsEnabled = onDefaultCheatsEnabled,
                             onExportSave = onExportSave,
                             onImportSave = onImportSave,
                             onRequestResetSave = { pendingResetGame = it }
@@ -172,6 +187,8 @@ fun Collection(
                             onAspectFill = { onGameAspectFill(detailGame.id, it) },
                             onHideCursor = { onGameHideCursor(detailGame.id, it) },
                             onDragLift = { onGameDragLift(detailGame.id, it) },
+                            onMuted = { onGameMuted(detailGame.id, it) },
+                            onCheatsEnabled = { onGameCheatsEnabled(detailGame.id, it) },
                             onExportSave = { onExportSave(detailGame.id) },
                             onImportSave = { onImportSave(detailGame.id) },
                             onRequestResetSave = { pendingResetGame = detailGame }
@@ -293,7 +310,7 @@ private fun PlayScreen(
                         Modifier.weight(0.92f),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        SectionHeading("Installed")
+                        SectionHeading("Collection")
                         InstalledShelf(installed, onPlay, onDetails)
                     }
                 }
@@ -305,7 +322,7 @@ private fun PlayScreen(
                         onDetails = { onDetails(spotlight.id) }
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        SectionHeading("Installed")
+                        SectionHeading("Collection")
                         InstalledShelf(installed, onPlay, onDetails)
                     }
                 }
@@ -524,8 +541,6 @@ private fun LibraryScreen(
 ) {
     val palette = LocalDinerPalette.current
     val scroll = rememberScrollState()
-    val playable = remember(games) { games.filter { it.playable } }
-    val upcoming = remember(games) { games.filter { !it.playable } }
 
     Column(
         modifier = Modifier
@@ -533,34 +548,17 @@ private fun LibraryScreen(
             .verticalScroll(scroll)
             .padding(horizontal = 20.dp)
             .padding(top = 16.dp, bottom = 112.dp),
-        verticalArrangement = Arrangement.spacedBy(24.dp)
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Library",
-                color = palette.textPrimary,
-                fontSize = 23.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.3).sp
-            )
-            MetaChip(text = "${playable.size} of ${games.size} playable")
-        }
+        Text(
+            text = "Library",
+            color = palette.textPrimary,
+            fontSize = 23.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.3).sp
+        )
 
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SectionHeading("Playable")
-            LibraryIconGrid(games = playable, onSelect = { onOpenDetails(it.id) })
-        }
-
-        if (upcoming.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionHeading("Coming soon")
-                LibraryIconGrid(games = upcoming, onSelect = null)
-            }
-        }
+        LibraryIconGrid(games = games, onSelect = { onOpenDetails(it.id) })
     }
 }
 
@@ -684,6 +682,8 @@ private fun GameDetailsScreen(
     onAspectFill: (Boolean) -> Unit,
     onHideCursor: (Boolean) -> Unit,
     onDragLift: (Boolean) -> Unit,
+    onMuted: (Boolean) -> Unit,
+    onCheatsEnabled: (Boolean) -> Unit,
     onExportSave: () -> Unit,
     onImportSave: () -> Unit,
     onRequestResetSave: () -> Unit
@@ -762,9 +762,9 @@ private fun GameDetailsScreen(
             }
         }
 
-        // Per-game Display & touch controls (matching FloatingMenuOverlay vocabulary)
+        // Per-game Gameplay & controls
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionHeading("Display & touch")
+            SectionHeading("Gameplay & controls")
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = palette.bgSurface,
@@ -774,6 +774,13 @@ private fun GameDetailsScreen(
                     DisplayModeRow(aspectFill = game.aspectFill, onChange = onAspectFill)
                     HorizontalDivider(color = palette.borderSubtle)
                     SettingSwitchRow(
+                        title = "Mute game audio",
+                        subtitle = "Start muted; toggle anytime in Quick menu",
+                        checked = game.muted,
+                        onCheckedChange = onMuted
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
                         title = "Hide mouse cursor",
                         subtitle = "Hide desktop cursor graphics during touch play",
                         checked = game.hideCursor,
@@ -781,10 +788,17 @@ private fun GameDetailsScreen(
                     )
                     HorizontalDivider(color = palette.borderSubtle)
                     SettingSwitchRow(
-                        title = "Drag lift offset",
-                        subtitle = "Offset dragged customers above your finger",
+                        title = "Lift dragged customers",
+                        subtitle = "Shift dragged customers slightly above your finger",
                         checked = game.dragLift,
                         onCheckedChange = onDragLift
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Enable cheats",
+                        subtitle = "Show this game's cheats in the in-game Quick menu",
+                        checked = game.cheatsEnabled,
+                        onCheckedChange = onCheatsEnabled
                     )
                 }
             }
@@ -816,11 +830,14 @@ private fun SettingsScreen(
     versionName: String,
     defaults: GlobalDefaults,
     games: List<GameEntry>,
-    totalGamesCount: Int,
     onTheme: (String) -> Unit,
     onDefaultAspectFill: (Boolean) -> Unit,
     onDefaultHideCursor: (Boolean) -> Unit,
     onDefaultDragLift: (Boolean) -> Unit,
+    onDefaultMuted: (Boolean) -> Unit,
+    onKeepScreenAwake: (Boolean) -> Unit,
+    onConfirmExit: (Boolean) -> Unit,
+    onDefaultCheatsEnabled: (Boolean) -> Unit,
     onExportSave: (String) -> Unit,
     onImportSave: (String) -> Unit,
     onRequestResetSave: (GameEntry) -> Unit
@@ -869,9 +886,9 @@ private fun SettingsScreen(
             }
         }
 
-        // 2. Gameplay & touch defaults (applies across all installed games)
+        // 2. Gameplay & controls
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SectionHeading("Gameplay & touch defaults")
+            SectionHeading("Gameplay & controls")
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = palette.bgSurface,
@@ -881,6 +898,13 @@ private fun SettingsScreen(
                     DisplayModeRow(aspectFill = defaults.aspectFill, onChange = onDefaultAspectFill)
                     HorizontalDivider(color = palette.borderSubtle)
                     SettingSwitchRow(
+                        title = "Mute game audio",
+                        subtitle = "Start games muted; toggle anytime in Quick menu",
+                        checked = defaults.muted,
+                        onCheckedChange = onDefaultMuted
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
                         title = "Hide mouse cursor",
                         subtitle = "Hide desktop cursor graphics during touch play",
                         checked = defaults.hideCursor,
@@ -888,23 +912,49 @@ private fun SettingsScreen(
                     )
                     HorizontalDivider(color = palette.borderSubtle)
                     SettingSwitchRow(
-                        title = "Drag lift offset",
-                        subtitle = "Offset dragged customers above your finger",
+                        title = "Lift dragged customers",
+                        subtitle = "Shift dragged customers slightly above your finger",
                         checked = defaults.dragLift,
                         onCheckedChange = onDefaultDragLift
                     )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Keep screen awake",
+                        subtitle = "Prevent the display from dimming while playing",
+                        checked = defaults.keepScreenAwake,
+                        onCheckedChange = onKeepScreenAwake
+                    )
+                    HorizontalDivider(color = palette.borderSubtle)
+                    SettingSwitchRow(
+                        title = "Confirm before exiting",
+                        subtitle = "Ask before closing a game when pressing Back",
+                        checked = defaults.confirmExit,
+                        onCheckedChange = onConfirmExit
+                    )
                 }
             }
-            Text(
-                text = "Changes apply to all games. You can still customize each title individually.",
-                color = palette.textSecondary,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
         }
 
-        // 3. Saves & backup
+        // 3. Cheats
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionHeading("Cheats")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = palette.bgSurface,
+                border = BorderStroke(1.dp, palette.borderSubtle)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    SettingSwitchRow(
+                        title = "Enable cheats",
+                        subtitle = "Show per-game cheats in the in-game Quick menu",
+                        checked = defaults.cheatsEnabled,
+                        onCheckedChange = onDefaultCheatsEnabled
+                    )
+                }
+            }
+        }
+
+        // 4. Saves & backup
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SectionHeading("Saves & backup")
             Surface(
@@ -932,7 +982,7 @@ private fun SettingsScreen(
             }
         }
 
-        // 4. About collection
+        // 5. About & credits
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SectionHeading("About")
             Surface(
@@ -945,9 +995,9 @@ private fun SettingsScreen(
                     HorizontalDivider(color = palette.borderSubtle)
                     AboutRow("Total playtime", formatPlaytimeShort(totalPlayed))
                     HorizontalDivider(color = palette.borderSubtle)
-                    AboutRow("Playable titles", "${games.size} of $totalGamesCount")
+                    AboutRow("Ported by", "xnote12")
                     HorizontalDivider(color = palette.borderSubtle)
-                    AboutRow("Architecture", "arm64-v8a")
+                    AboutRow("Original games", "Gamelab / PlayFirst")
                 }
             }
         }
@@ -1268,9 +1318,15 @@ private fun CollectionPreviewLight() {
         onDefaultAspectFill = {},
         onDefaultHideCursor = {},
         onDefaultDragLift = {},
+        onDefaultMuted = {},
+        onKeepScreenAwake = {},
+        onConfirmExit = {},
+        onDefaultCheatsEnabled = {},
         onGameAspectFill = { _, _ -> },
         onGameHideCursor = { _, _ -> },
         onGameDragLift = { _, _ -> },
+        onGameMuted = { _, _ -> },
+        onGameCheatsEnabled = { _, _ -> },
         onExportSave = {},
         onImportSave = {},
         onResetSave = {},

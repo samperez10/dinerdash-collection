@@ -142,13 +142,6 @@ jobs:
           cmake --build build_host -j2
           ./build_host/runtime_unit_tests
           ./build_host/dd_host_test --game-dir games/dd1/game --save-dir /tmp/dd-save --playtest --dump-dir /tmp/dd-playtest
-      - name: Upload signed APK workflow artifact
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v4
-        with:
-          name: dinerdash-collection-arm64
-          path: dinerdash-collection-arm64.apk
-          retention-days: 7
       - name: Publish APK
         if: github.ref == 'refs/heads/main'
         env:
